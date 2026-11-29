@@ -23,7 +23,8 @@ function isDevspaceNodeModulesBin(pathEntry: string): boolean {
     // SAFETY: The surrounding checks or construction already match this type.
     const packageInfo = JSON.parse(readFileSync(packageJson, "utf8")) as { name?: unknown };
 
-    return packageInfo.name === "@waishnav/devspace";
+    return packageInfo.name === "@waishnav/devspace"
+      || packageInfo.name === "@yoyooyoooyoooo/devspace";
   } catch {
     return false;
   }
