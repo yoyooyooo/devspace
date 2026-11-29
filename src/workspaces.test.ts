@@ -97,6 +97,23 @@ test("workspace instruction symlinks cannot escape the workspace", {
   );
 });
 
+test("opening a parent lists a nested repository root without scanning inside it", async (t) => {
+  const context = await fixture(t);
+  const repo = join(context.root, "project");
+  await mkdir(join(repo, "pkg"), { recursive: true });
+  await mkdir(join(repo, ".git"));
+  await writeFile(join(repo, "AGENTS.md"), "project instructions\n");
+  await writeFile(join(repo, "pkg", "AGENTS.md"), "deep instructions\n");
+
+  const opened = await context.registry.openWorkspace(context.root);
+
+  assert.deepEqual(
+    opened.availableAgentsFiles.map((file) => file.path).sort(),
+    [join(context.root, "nested", "AGENTS.md"), join(repo, "AGENTS.md")].sort(),
+  );
+  assert.match(opened.instructionDiscoveryNote ?? "", /nested Git repositories/);
+});
+
 test("opening a missing checkout creates its workspace root", async (t) => {
   const context = await fixture(t);
   const missingRoot = join(context.root, "missing", "workspace");
