@@ -9,7 +9,7 @@
 <p align="center">Give ChatGPT, Claude, and Grok Bot your computer. Let any coding agent hand work to any other.</p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/@waishnav/devspace"><img alt="npm" src="https://img.shields.io/npm/v/%40waishnav%2Fdevspace?style=flat-square" /></a>
+  <a href="https://www.npmjs.com/package/@yoyooyoooyoooo/devspace"><img alt="npm" src="https://img.shields.io/npm/v/%40yoyooyoooyoooo%2Fdevspace?style=flat-square" /></a>
   <a href="https://github.com/Waishnav/devspace/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Waishnav/devspace/ci.yml?style=flat-square&branch=main" /></a>
   <a href="https://github.com/Waishnav/devspace/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/npm/l/%40waishnav%2Fdevspace?style=flat-square" /></a>
 </p>
@@ -85,7 +85,7 @@ powershell -c "irm https://devspace.run/install.ps1 | iex"
 The installer uses a compatible Node (`>=22.19 <27`) on your `PATH` or
 downloads Node 24 LTS for DevSpace alone, installs without `sudo`, and starts
 `devspace init`. Rerun it to update. If you manage Node yourself,
-`npm install -g @waishnav/devspace` followed by `devspace init` also works.
+`npm install -g @yoyooyoooyoooo/devspace` followed by `devspace init` also works.
 
 `devspace init` asks where you will use DevSpace and which agents it may run as
 subagents. Each question can also be answered with a flag, so scripts and
