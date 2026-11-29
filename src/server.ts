@@ -576,6 +576,7 @@ function registerMcpSurface(
         availableAgentsFiles,
         workspaceReused,
         includeBootstrapContext,
+        instructionDiscoveryNote,
       } = await workspaces.openWorkspace(
         { path, mode, baseRef },
         { conversationScopeId: conversationScopeIdFromRequestMeta(_meta) },
@@ -650,13 +651,16 @@ function registerMcpSurface(
           ? "Use this workspace_id for subsequent work in this isolated worktree. Keep reusing it while working in this worktree. Follow the project instructions, nested instruction files, skills, agent profiles, and diagnostics returned for it."
           : cardInstruction;
 
-      const instruction = preloadedSubagentInstructions && includeBootstrapContext
-        ? [
-            workspaceInstruction,
-            "Subagent workflow instructions:",
-            preloadedSubagentInstructions,
-          ].join("\n\n")
-        : workspaceInstruction;
+      const instruction = [
+        preloadedSubagentInstructions && includeBootstrapContext
+          ? [
+              workspaceInstruction,
+              "Subagent workflow instructions:",
+              preloadedSubagentInstructions,
+            ].join("\n\n")
+          : workspaceInstruction,
+        includeBootstrapContext ? instructionDiscoveryNote : undefined,
+      ].filter(Boolean).join("\n\n");
 
       const codeMode = codeModeRegistry
         ? { language: "javascript" as const, tool_signatures: codeModeRegistry.signatures() }
@@ -726,7 +730,10 @@ function registerMcpSurface(
             agentProviders: cardAgentProviders,
             agents: cardAgents,
             review,
-            instruction: cardInstruction,
+            instruction: [
+              cardInstruction,
+              includeBootstrapContext ? instructionDiscoveryNote : undefined,
+            ].filter(Boolean).join("\n\n"),
             summary: {
               mode: workspace.mode,
               agentsFiles: cardAgentsFiles.length,

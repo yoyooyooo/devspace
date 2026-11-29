@@ -9,8 +9,8 @@ import type {
   WorkspaceSession,
   WorkspaceStore,
 } from "./workspace-store.js";
-import { mkdir, opendir, readFile, realpath, stat } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { mkdir, readFile, realpath, stat } from "node:fs/promises";
+import { dirname, relative, resolve, sep } from "node:path";
 import { loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
 import type { ServerConfig } from "./config.js";
 import {
@@ -37,6 +37,10 @@ import {
   loadLocalAgentProfiles,
   type LocalAgentProfile,
 } from "./local-agent-profiles.js";
+import {
+  discoverWorkspaceInstructions,
+  instructionDiscoveryNote,
+} from "./workspace-instruction-discovery.js";
 
 export interface LoadedAgentsFile {
   path: string;
@@ -74,6 +78,7 @@ export type WorkspaceDescription =
       agentsFiles: string[];
       availableAgentsFiles: string[];
       skills: Array<{ name: string; description: string }>;
+      instructionDiscoveryNote?: string;
     }
   | { available: false; reason: string };
 
@@ -83,6 +88,7 @@ export interface WorkspaceContext {
   availableAgentsFiles: AvailableAgentsFile[];
   workspaceReused: boolean;
   includeBootstrapContext: boolean;
+  instructionDiscoveryNote?: string;
 }
 
 export interface WorkspaceReadPath {
@@ -272,14 +278,15 @@ export class WorkspaceRegistry {
   private async reusedWorkspaceContext(workspace: Workspace): Promise<WorkspaceContext> {
     workspace.agentProfiles = await loadLocalAgentProfiles(this.config, workspace.root);
     const agentsFiles = await this.loadInitialAgentsFiles(workspace.root);
-    const availableAgentsFiles = await this.findAvailableAgentsFiles(workspace.root, agentsFiles);
+    const discovered = await this.findAvailableAgentsFiles(workspace.root, agentsFiles);
 
     return {
       workspace,
       agentsFiles,
-      availableAgentsFiles,
+      availableAgentsFiles: discovered.files,
       workspaceReused: true,
       includeBootstrapContext: true,
+      instructionDiscoveryNote: discovered.note,
     };
   }
 
@@ -569,14 +576,15 @@ export class WorkspaceRegistry {
     });
     this.rememberWorkspace(workspace);
     const agentsFiles = await this.loadInitialAgentsFiles(workspace.root);
-    const availableAgentsFiles = await this.findAvailableAgentsFiles(workspace.root, agentsFiles);
+    const discovered = await this.findAvailableAgentsFiles(workspace.root, agentsFiles);
 
     return {
       workspace,
       agentsFiles,
-      availableAgentsFiles,
+      availableAgentsFiles: discovered.files,
       workspaceReused: false,
       includeBootstrapContext: true,
+      instructionDiscoveryNote: discovered.note,
     };
   }
 
@@ -590,15 +598,16 @@ export class WorkspaceRegistry {
     try {
       this.assertWorkspaceRootAllowed(session.root, session.mode, session.sourceRoot);
       const agentsFiles = await this.loadInitialAgentsFiles(session.root);
-      const availableAgentsFiles = await this.findAvailableAgentsFiles(session.root, agentsFiles);
+      const discovered = await this.findAvailableAgentsFiles(session.root, agentsFiles);
 
       return {
         available: true,
         agentsFiles: agentsFiles.map((file) => formatAgentsPath(file.path, session.root)),
-        availableAgentsFiles: availableAgentsFiles.map((file) => formatAgentsPath(file.path, session.root)),
+        availableAgentsFiles: discovered.files.map((file) => formatAgentsPath(file.path, session.root)),
         skills: this.loadSkillsForWorkspace(session.root).skills
           .filter((skill) => !skill.disableModelInvocation)
           .map((skill) => ({ name: skill.name, description: skill.description })),
+        instructionDiscoveryNote: discovered.note,
       };
     } catch (error) {
       return { available: false, reason: error instanceof Error ? error.message : String(error) };
@@ -707,7 +716,7 @@ export class WorkspaceRegistry {
   private async findAvailableAgentsFiles(
     root: string,
     loadedFiles: LoadedAgentsFile[],
-  ): Promise<AvailableAgentsFile[]> {
+  ): Promise<{ files: AvailableAgentsFile[]; note?: string }> {
     const loadedPaths = new Set(loadedFiles.map((file) => resolve(file.path)));
     const loadedRealPaths = new Set<string>();
 
@@ -717,22 +726,24 @@ export class WorkspaceRegistry {
       if (realPath) loadedRealPaths.add(realPath);
     }
 
-    const discovered: AvailableAgentsFile[] = [];
+    const discovered = await discoverWorkspaceInstructions(root);
+    const files: AvailableAgentsFile[] = [];
 
-    await walkWorkspace(root, async (path, entry) => {
-      if (!entry.isFile()) return;
+    for (const file of discovered.files) {
+      if (loadedPaths.has(file.path)) continue;
+      const realPath = await tryRealpath(file.path);
 
-      if (!CONTEXT_FILE_NAMES.has(entry.name)) return;
+      if (realPath && loadedRealPaths.has(realPath)) continue;
 
-      if (loadedPaths.has(path)) return;
-      const realPath = await tryRealpath(path);
+      files.push({ path: file.path });
+    }
 
-      if (realPath && loadedRealPaths.has(realPath)) return;
+    files.sort((a, b) => a.path.localeCompare(b.path));
 
-      discovered.push({ path });
-    });
-
-    return discovered.sort((a, b) => a.path.localeCompare(b.path));
+    return {
+      files,
+      note: instructionDiscoveryNote(discovered),
+    };
   }
 }
 
@@ -758,21 +769,6 @@ export async function ensureCheckoutWorkspaceRoot(
 
   return await ops.stat(path);
 }
-
-const CONTEXT_FILE_NAMES = new Set(["AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]);
-
-const SKIPPED_CONTEXT_DIRS = new Set([
-  ".git",
-  ".hg",
-  ".svn",
-  ".devspace",
-  "node_modules",
-  "dist",
-  "build",
-  ".next",
-  ".turbo",
-  ".cache",
-]);
 
 export function formatAgentsPath(path: string, workspaceRoot: string | undefined): string {
   if (!workspaceRoot) return path.split(sep).join("/");
@@ -830,33 +826,6 @@ async function tryRealpath(path: string): Promise<string | undefined> {
     return await realpath(path);
   } catch {
     return undefined;
-  }
-}
-
-async function walkWorkspace(
-  directory: string,
-  visit: (path: string, entry: { name: string; isFile(): boolean; isDirectory(): boolean }) => Promise<void> | void,
-): Promise<void> {
-  let entries;
-
-  try {
-    entries = await opendir(directory);
-  } catch {
-    return;
-  }
-
-  for await (const entry of entries) {
-    const path = join(directory, entry.name);
-
-    if (entry.isDirectory()) {
-      if (!SKIPPED_CONTEXT_DIRS.has(entry.name)) {
-        await walkWorkspace(path, visit);
-      }
-
-      continue;
-    }
-
-    await visit(path, entry);
   }
 }
 
