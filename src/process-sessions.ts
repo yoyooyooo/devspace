@@ -49,6 +49,7 @@ export interface WriteStdinInput {
   rows?: number;
   yieldTimeMs?: number;
   maxOutputTokens?: number;
+  signal?: AbortSignal;
 }
 
 export interface ProcessSnapshot {
@@ -359,58 +360,66 @@ export class ProcessSessionManager {
   }
 
   async write(input: WriteStdinInput): Promise<ProcessSnapshot> {
+    input.signal?.throwIfAborted();
     const session = this.getOwnedSession(input.workspaceId, input.sessionId);
     this.clearIdleTimer(session);
-    const chars = input.chars ?? "";
 
-    const interactionRequested =
-      chars.length > 0 || input.columns !== undefined || input.rows !== undefined;
+    try {
+      const chars = input.chars ?? "";
 
-    if (input.columns !== undefined || input.rows !== undefined) {
-      session.columns = terminalSize(input.columns, session.columns);
-      session.rows = terminalSize(input.rows, session.rows);
+      const interactionRequested =
+        chars.length > 0 || input.columns !== undefined || input.rows !== undefined;
 
-      if (!session.process?.resize) {
-        if (session.running && !session.killTimer) this.scheduleIdleTimer(session);
-        throw new Error(`Process session ${session.id} is not a PTY and cannot be resized.`);
+      if (input.columns !== undefined || input.rows !== undefined) {
+        session.columns = terminalSize(input.columns, session.columns);
+        session.rows = terminalSize(input.rows, session.rows);
+
+        if (!session.process?.resize) {
+          throw new Error(`Process session ${session.id} is not a PTY and cannot be resized.`);
+        }
+
+        session.process.resize(session.columns, session.rows);
       }
 
-      session.process.resize(session.columns, session.rows);
+      const interruptRequested = chars.includes("\u0003") && session.running;
+
+      if (interruptRequested) {
+        session.interruptCount += 1;
+
+        if (session.interruptCount === 1) session.process?.kill("SIGINT");
+        else this.terminateSessionProcess(session);
+      }
+
+      const writableChars = chars.replaceAll("\u0003", "");
+
+      if (!session.isPty && writableChars.includes("\u0004")) {
+        const beforeEof = writableChars.slice(0, writableChars.indexOf("\u0004"));
+
+        if (beforeEof && session.running) session.process?.write(beforeEof);
+
+        if (session.running) session.process?.closeInput?.();
+      } else if (writableChars && session.running) {
+        session.process?.write(writableChars);
+      }
+
+      if ((interactionRequested || !session.buffer.hasOutput()) && session.running) {
+        const fallback = interactionRequested ? DEFAULT_INTERACTIVE_YIELD_MS : DEFAULT_POLL_YIELD_MS;
+        const yieldTimeMs = boundedInteger(input.yieldTimeMs, fallback, MAX_PROCESS_YIELD_MS);
+        await this.waitForExit(session, yieldTimeMs, input.signal);
+      }
+
+      // A cancelled request must not drain output or discard the completed session.
+      input.signal?.throwIfAborted();
+      const snapshot = this.consume(session, input.maxOutputTokens);
+
+      if (!session.running) this.removeSession(session.id);
+
+      return snapshot;
+    } finally {
+      if (session.running && !session.killTimer && this.sessions.has(session.id)) {
+        this.scheduleIdleTimer(session);
+      }
     }
-
-    const interruptRequested = chars.includes("\u0003") && session.running;
-
-    if (interruptRequested) {
-      session.interruptCount += 1;
-
-      if (session.interruptCount === 1) session.process?.kill("SIGINT");
-      else this.terminateSessionProcess(session);
-    }
-
-    const writableChars = chars.replaceAll("\u0003", "");
-
-    if (!session.isPty && writableChars.includes("\u0004")) {
-      const beforeEof = writableChars.slice(0, writableChars.indexOf("\u0004"));
-
-      if (beforeEof && session.running) session.process?.write(beforeEof);
-
-      if (session.running) session.process?.closeInput?.();
-    } else if (writableChars && session.running) {
-      session.process?.write(writableChars);
-    }
-
-    if ((interactionRequested || !session.buffer.hasOutput()) && session.running) {
-      const fallback = interactionRequested ? DEFAULT_INTERACTIVE_YIELD_MS : DEFAULT_POLL_YIELD_MS;
-      const yieldTimeMs = boundedInteger(input.yieldTimeMs, fallback, MAX_PROCESS_YIELD_MS);
-      await this.waitForExit(session, yieldTimeMs);
-    }
-
-    const snapshot = this.consume(session, input.maxOutputTokens);
-
-    if (!session.running) this.removeSession(session.id);
-    else if (!session.killTimer) this.scheduleIdleTimer(session);
-
-    return snapshot;
   }
 
   terminate(workspaceId: string, sessionId: number): void {
@@ -448,18 +457,32 @@ export class ProcessSessionManager {
     }
   }
 
-  private async waitForExit(session: ProcessSession, yieldTimeMs: number): Promise<void> {
+  private async waitForExit(
+    session: ProcessSession,
+    yieldTimeMs: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
     let timer: NodeJS.Timeout | undefined;
+    let onAbort: (() => void) | undefined;
 
     try {
       await Promise.race([
         session.exitPromise,
-        new Promise<void>((resolve) => {
+        new Promise<void>((resolve, reject) => {
           timer = setTimeout(resolve, yieldTimeMs);
+
+          if (signal) {
+            onAbort = () => reject(signal.reason);
+            signal.addEventListener("abort", onAbort, { once: true });
+
+            if (signal.aborted) onAbort();
+          }
         }),
       ]);
     } finally {
       if (timer) clearTimeout(timer);
+
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
     }
   }
 
