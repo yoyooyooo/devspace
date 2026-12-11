@@ -120,6 +120,10 @@ const MAX_CACHED_WORKSPACES = 32;
 export class WorkspaceRegistry {
   private readonly workspaces = new Map<string, Workspace>();
   private readonly pendingCheckoutOpens = new Map<string, Promise<WorkspaceContext>>();
+  private readonly pendingInstructionScans = new Map<
+    string,
+    Promise<Awaited<ReturnType<typeof discoverWorkspaceInstructions>>>
+  >();
   private readonly pendingRestores = new Map<
     string,
     Promise<BetterResult<void, ManagedWorktreeFeatureError>>
@@ -726,7 +730,7 @@ export class WorkspaceRegistry {
       if (realPath) loadedRealPaths.add(realPath);
     }
 
-    const discovered = await discoverWorkspaceInstructions(root);
+    const discovered = await this.discoverInstructions(root);
     const files: AvailableAgentsFile[] = [];
 
     for (const file of discovered.files) {
@@ -744,6 +748,23 @@ export class WorkspaceRegistry {
       files,
       note: instructionDiscoveryNote(discovered),
     };
+  }
+
+  private async discoverInstructions(
+    root: string,
+  ): Promise<Awaited<ReturnType<typeof discoverWorkspaceInstructions>>> {
+    const pending = this.pendingInstructionScans.get(root);
+
+    if (pending) return pending;
+
+    const scan = discoverWorkspaceInstructions(root);
+    this.pendingInstructionScans.set(root, scan);
+
+    try {
+      return await scan;
+    } finally {
+      this.pendingInstructionScans.delete(root);
+    }
   }
 }
 
