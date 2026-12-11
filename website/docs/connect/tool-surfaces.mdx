@@ -25,7 +25,7 @@ JavaScript tool composition.
     | `read` | Read a file inside the workspace. |
     | `apply_patch` | Apply a Codex-format patch. |
     | `exec_command` | Run a command; returns a process session if it outlives its yield window. |
-    | `write_stdin` | Poll a running session, send input, resize a PTY, or send Ctrl-C. |
+    | `write_stdin` | Poll a running session, send input, resize a PTY, send Ctrl-C, or close stdin (`\u0004`). |
     | `show_changes` | Render the combined diff for the turn and advance the review point. |
   </Tab>
   <Tab title="claude (Claude and others)">
@@ -46,7 +46,9 @@ than shell redirection.
 
 On the Codex surface, set `tty: true` only for commands that need a terminal.
 Use `write_stdin` with the returned `session_id` for commands that outlive the
-yield window; do not rerun them.
+yield window; do not rerun them. Running sessions that go five minutes without
+`write_stdin` activity are automatically terminated so abandoned commands do
+not linger on the machine.
 
 ## Workspace context
 

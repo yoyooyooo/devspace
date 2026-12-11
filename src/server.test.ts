@@ -226,6 +226,25 @@ test("cancelling Code Mode stops a command whose exec_command call has not retur
   await assertStopsGrowing(join(context.project, "ticks"));
 });
 
+test("a completed Code Mode script stops background commands it did not await", async (t) => {
+  const context = await fixture(t, { experimentalCodeMode: true, uiEnabled: false });
+  // SAFETY: The surrounding checks or construction already match this type.
+  const workspaceId = structuredContent(await callOpen(context.client, context.project)).workspace_id as string;
+
+  const result = structuredContent(await context.client.callTool({
+    name: "execute",
+    arguments: {
+      workspace_id: workspaceId,
+      code: `const s = await tools.exec_command({ cmd: "while true; do echo tick >> leaked-ticks; sleep 0.02; done", yield_time_ms: 150 });
+        return { running: s.running };`,
+    },
+  }));
+
+  assert.equal(result.status, "completed");
+  await waitForFile(join(context.project, "leaked-ticks"));
+  await assertStopsGrowing(join(context.project, "leaked-ticks"));
+});
+
 test("closing the MCP server stops running Code Mode scripts and their commands", async (t) => {
   const context = await fixture(t, { experimentalCodeMode: true, uiEnabled: false });
   // SAFETY: The surrounding checks or construction already match this type.
@@ -1468,13 +1487,14 @@ async function fixture(
 
   const activityJournal = activity ? new WorkspaceActivityJournal(activity) : undefined;
   const workspaces = new WorkspaceRegistry(config, store);
+  const processSessions = new ProcessSessionManager();
 
   const server = createMcpServer(
     config,
     options.surface ?? "codex",
     workspaces,
     createReviewCheckpointManager(),
-    new ProcessSessionManager(),
+    processSessions,
     resolveLocalAgentProviders,
     [],
     undefined,
@@ -1495,6 +1515,7 @@ async function fixture(
     closed = true;
     await client.close();
     await server.close();
+    await processSessions.shutdown();
     activity?.close();
     store.close();
   };

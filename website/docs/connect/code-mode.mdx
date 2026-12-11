@@ -72,9 +72,10 @@ command needs a terminal.
 | Concurrent nested calls per script | 4 |
 | Running scripts per server | 4 |
 
-Cancelling a script or shutting down the server stops commands owned by running
-scripts. Execution results and process sessions are memory-only and are lost
-on restart. Completed execution records expire after five minutes.
+When a script finishes, fails, or is cancelled — or when the server shuts down
+— any commands still running on behalf of that script are stopped. Execution
+results and process sessions are memory-only and are lost on restart. Completed
+execution records expire after five minutes.
 
 Completed side effects are not rolled back when a script fails or is cancelled.
 After changing files, call the separate `show_changes` tool once to review the

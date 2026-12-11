@@ -217,7 +217,7 @@ export class CodeModeExecutions {
       execution.error = error instanceof Error ? error.message : String(error);
       execution.status = execution.controller.signal.aborted ? "cancelled" : "failed";
     } finally {
-      if (execution.status !== "completed") recordUnconfirmedExits(execution, await execution.processes.terminate());
+      recordUnconfirmedExits(execution, await execution.processes.terminate());
       execution.finishedAt = performance.now();
       execution.cleanupTimer = setTimeout(() => this.executions.delete(execution.id), COMPLETED_TTL_MS);
       execution.cleanupTimer.unref();
