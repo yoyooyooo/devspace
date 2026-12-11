@@ -4,7 +4,12 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { HeadTailBuffer, ProcessOwner, ProcessSessionManager } from "./process-sessions.js";
+import {
+  HeadTailBuffer,
+  ProcessOwner,
+  ProcessSessionManager,
+  type ProcessSessionManagerOptions,
+} from "./process-sessions.js";
 
 const node = process.platform === "win32"
   ? `"${process.execPath}"`
@@ -211,6 +216,167 @@ test("Ctrl-C interrupts a running session", async (t) => {
   if (process.platform !== "win32") assert.equal(interrupted.signal, "SIGINT");
 });
 
+test("Ctrl-D closes pipe stdin so commands awaiting EOF can finish", async (t) => {
+  const manager = createManager(t);
+
+  const awaitingEof = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "let body = ''; process.stdin.on('data', d => body += d); process.stdin.on('end', () => { console.log('eof:' + body.trim()); process.exit(0); });"`,
+    yieldTimeMs: 20,
+  });
+
+  assert.equal(awaitingEof.running, true);
+  assert.ok(awaitingEof.sessionId);
+
+  const finished = await manager.write({
+    workspaceId: "workspace-a",
+    sessionId: awaitingEof.sessionId,
+    chars: "payload\n\u0004",
+    yieldTimeMs: 2_000,
+  });
+
+  assert.equal(finished.running, false);
+  assert.equal(finished.exitCode, 0);
+  assert.match(finished.output, /eof:payload/);
+});
+
+test("a second Ctrl-C escalates past SIGINT and SIGTERM when a session ignores both", { skip: process.platform === "win32" }, async (t) => {
+  const manager = createManager(t, { terminateGraceMs: 80 });
+
+  const stubborn = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "process.on('SIGINT', () => {}); process.on('SIGTERM', () => {}); console.log('ready'); setInterval(() => {}, 1000);"`,
+    yieldTimeMs: 150,
+  });
+
+  assert.equal(stubborn.running, true);
+  assert.ok(stubborn.sessionId);
+
+  const firstCtrlC = await manager.write({
+    workspaceId: "workspace-a",
+    sessionId: stubborn.sessionId,
+    chars: "\u0003",
+    yieldTimeMs: 50,
+  });
+
+  assert.equal(firstCtrlC.running, true);
+
+  const secondCtrlC = await manager.write({
+    workspaceId: "workspace-a",
+    sessionId: stubborn.sessionId,
+    chars: "\u0003",
+    yieldTimeMs: 2_000,
+  });
+
+  assert.equal(secondCtrlC.running, false);
+  assert.equal(secondCtrlC.signal, "SIGKILL");
+});
+
+test("an abandoned running session is reaped after idle timeout even if it ignores SIGTERM", { skip: process.platform === "win32" }, async (t) => {
+  const manager = createManager(t, {
+    idleSessionTtlMs: 100,
+    terminateGraceMs: 80,
+    completedSessionTtlMs: 1_000,
+  });
+
+  const dir = mkdtempSync(join(tmpdir(), "devspace-idle-reap-"));
+  const pidFile = join(dir, "child.pid");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const abandoned = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: dir,
+    command: `${node} -e "const fs = require('node:fs'); fs.writeFileSync('child.pid', String(process.pid)); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"`,
+    yieldTimeMs: 120,
+  });
+
+  assert.equal(abandoned.running, true);
+  assert.ok(abandoned.sessionId);
+
+  await new Promise((resolve) => setTimeout(resolve, 350));
+
+  const childPid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+  assert.equal(Number.isSafeInteger(childPid) && childPid > 0, true);
+  assert.throws(() => process.kill(childPid, 0), /ESRCH/);
+
+  const finalSnapshot = await manager.write({
+    workspaceId: "workspace-a",
+    sessionId: abandoned.sessionId,
+    yieldTimeMs: 10,
+  });
+
+  assert.equal(finalSnapshot.running, false);
+  assert.equal(finalSnapshot.signal, "SIGKILL");
+  assert.match(finalSnapshot.output, /timed out after 100ms without write_stdin activity/);
+
+  await assert.rejects(
+    manager.write({
+      workspaceId: "workspace-a",
+      sessionId: abandoned.sessionId,
+      yieldTimeMs: 10,
+    }),
+    /Unknown process session/,
+  );
+});
+
+test("active write_stdin polling renews the idle lease of a long-running session", async (t) => {
+  const manager = createManager(t, {
+    idleSessionTtlMs: 140,
+    terminateGraceMs: 60,
+  });
+
+  let snapshot = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "setTimeout(() => { console.log('completed-after-polls'); process.exit(0); }, 320);"`,
+    yieldTimeMs: 30,
+  });
+
+  assert.equal(snapshot.running, true);
+  const sessionId = snapshot.sessionId;
+  assert.ok(sessionId);
+  let collected = snapshot.output;
+
+  while (snapshot.running) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    snapshot = await manager.write({
+      workspaceId: "workspace-a",
+      sessionId,
+      yieldTimeMs: 60,
+    });
+    collected += snapshot.output;
+  }
+
+  assert.equal(snapshot.exitCode, 0);
+  assert.match(collected, /completed-after-polls/);
+});
+
+test("shutdown escalates to SIGKILL for running sessions that ignore SIGTERM", { skip: process.platform === "win32" }, async (t) => {
+  const manager = new ProcessSessionManager({
+    terminateGraceMs: 80,
+  });
+
+  const dir = mkdtempSync(join(tmpdir(), "devspace-shutdown-kill-"));
+  const pidFile = join(dir, "child.pid");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const started = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: dir,
+    command: `${node} -e "const fs = require('node:fs'); fs.writeFileSync('child.pid', String(process.pid)); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"`,
+    yieldTimeMs: 120,
+  });
+
+  assert.equal(started.running, true);
+  await manager.shutdown();
+
+  const childPid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+  assert.equal(Number.isSafeInteger(childPid) && childPid > 0, true);
+  assert.throws(() => process.kill(childPid, 0), /ESRCH/);
+});
+
 test("output beyond the token limit is reported as truncated", async (t) => {
   const manager = createManager(t);
 
@@ -286,7 +452,7 @@ test("termination stays bounded when a descendant escapes the process group", { 
   const owner = new ProcessOwner();
   const dir = mkdtempSync(join(tmpdir(), "devspace-escape-"));
   const pidFile = join(dir, "escaped.pid");
-  t.after(() => {
+  t.after(async () => {
     // Only signal a real positive PID: kill(0) would signal this test's own process group.
     const escapedPid = existsSync(pidFile) ? Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10) : NaN;
 
@@ -298,7 +464,7 @@ test("termination stays bounded when a descendant escapes the process group", { 
       }
     }
 
-    escapeManager.shutdown();
+    await escapeManager.shutdown();
     rmSync(dir, { recursive: true, force: true });
   });
   await escapeManager.runOwned(owner, () => escapeManager.start({
@@ -313,10 +479,14 @@ test("termination stays bounded when a descendant escapes the process group", { 
   assert.ok(Date.now() - startedAt < 10_000, "termination stays bounded");
 });
 
-function createManager(t: TestContext): ProcessSessionManager {
+function createManager(
+  t: TestContext,
+  overrides: ProcessSessionManagerOptions = {},
+): ProcessSessionManager {
   const manager = new ProcessSessionManager({
     maxBufferCharacters: 1_024,
     completedSessionTtlMs: 1_000,
+    ...overrides,
   });
 
   t.after(() => manager.shutdown());

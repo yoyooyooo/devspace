@@ -1370,7 +1370,7 @@ export function createServer(
         await codeModeExecutions?.shutdown();
         await toolActivities.waitForIdle();
         workspaceActivity.close();
-        processSessions.shutdown();
+        await processSessions.shutdown();
         oauthProvider.close();
         workspaceStore.close?.();
       })();
