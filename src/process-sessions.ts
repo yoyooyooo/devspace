@@ -7,6 +7,7 @@ const DEFAULT_EXEC_YIELD_MS = 10_000;
 const DEFAULT_INTERACTIVE_YIELD_MS = 250;
 const DEFAULT_POLL_YIELD_MS = 5_000;
 export const MAX_PROCESS_YIELD_MS = 12_000;
+export const MAX_CONFIGURABLE_PROCESS_YIELD_MS = 60_000;
 const DEFAULT_MAX_OUTPUT_TOKENS = 10_000;
 const DEFAULT_BUFFER_CHARACTERS = 1_000_000;
 const COMPLETED_SESSION_TTL_MS = 5 * 60 * 1_000;
@@ -97,6 +98,7 @@ export interface ProcessSessionManagerOptions {
   completedSessionTtlMs?: number;
   idleSessionTtlMs?: number;
   terminateGraceMs?: number;
+  maxYieldTimeMs?: number;
 }
 
 function boundedInteger(value: number | undefined, fallback: number, maximum: number): number {
@@ -316,6 +318,7 @@ export class ProcessSessionManager {
   private readonly completedSessionTtlMs: number;
   private readonly idleSessionTtlMs: number;
   private readonly terminateGraceMs: number;
+  private readonly maxYieldTimeMs: number;
   private nextSessionId = 1;
 
   constructor(options: ProcessSessionManagerOptions = {}) {
@@ -323,6 +326,9 @@ export class ProcessSessionManager {
     this.completedSessionTtlMs = options.completedSessionTtlMs ?? COMPLETED_SESSION_TTL_MS;
     this.idleSessionTtlMs = options.idleSessionTtlMs ?? DEFAULT_IDLE_SESSION_TTL_MS;
     this.terminateGraceMs = options.terminateGraceMs ?? OWNER_TERMINATE_GRACE_MS;
+    this.maxYieldTimeMs = options.maxYieldTimeMs === undefined
+      ? MAX_PROCESS_YIELD_MS
+      : Math.min(Math.max(1_000, Math.floor(options.maxYieldTimeMs)), MAX_CONFIGURABLE_PROCESS_YIELD_MS);
   }
 
   /** Runs fn so that every command it starts is adopted by owner. */
@@ -348,7 +354,7 @@ export class ProcessSessionManager {
 
     owner?.adopt(session);
 
-    const yieldTimeMs = boundedInteger(input.yieldTimeMs, DEFAULT_EXEC_YIELD_MS, MAX_PROCESS_YIELD_MS);
+    const yieldTimeMs = boundedInteger(input.yieldTimeMs, DEFAULT_EXEC_YIELD_MS, this.maxYieldTimeMs);
     await this.waitForExit(session, yieldTimeMs);
 
     const snapshot = this.consume(session, input.maxOutputTokens);
@@ -404,7 +410,7 @@ export class ProcessSessionManager {
 
       if ((interactionRequested || !session.buffer.hasOutput()) && session.running) {
         const fallback = interactionRequested ? DEFAULT_INTERACTIVE_YIELD_MS : DEFAULT_POLL_YIELD_MS;
-        const yieldTimeMs = boundedInteger(input.yieldTimeMs, fallback, MAX_PROCESS_YIELD_MS);
+        const yieldTimeMs = boundedInteger(input.yieldTimeMs, fallback, this.maxYieldTimeMs);
         await this.waitForExit(session, yieldTimeMs, input.signal);
       }
 

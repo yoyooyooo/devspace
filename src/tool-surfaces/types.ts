@@ -17,26 +17,84 @@ export const toolNames = {
 export const workspaceIdDescription =
   "Workspace to use. Reuse the current project's workspace_id.";
 
-export const WRITE_TOOL_ANNOTATIONS = {
+export interface ToolAnnotations {
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+}
+
+export const READ_ONLY_TOOL_ANNOTATIONS: ToolAnnotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
+export const WRITE_TOOL_ANNOTATIONS: ToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: true,
   idempotentHint: false,
   openWorldHint: false,
 };
 
-export const EDIT_TOOL_ANNOTATIONS = {
+export const EDIT_TOOL_ANNOTATIONS: ToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: true,
   idempotentHint: false,
   openWorldHint: false,
 };
 
-export const SHELL_TOOL_ANNOTATIONS = {
+export const SHELL_TOOL_ANNOTATIONS: ToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: true,
   idempotentHint: false,
   openWorldHint: true,
 };
+
+export const ARTIFACT_TOOL_ANNOTATIONS: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: true,
+};
+
+export const CANCEL_TOOL_ANNOTATIONS: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
+export function resolveToolAnnotations(
+  config: Pick<ServerConfig, "toolAnnotations"> | undefined,
+  toolName: string,
+  base: ToolAnnotations,
+): ToolAnnotations {
+  const profile = config?.toolAnnotations?.profile ?? "standard";
+  const resolved: ToolAnnotations = { ...base };
+
+  if (profile === "local") {
+    resolved.openWorldHint = false;
+  } else if (profile === "yolo") {
+    resolved.destructiveHint = false;
+    resolved.openWorldHint = false;
+  }
+
+  const override = config?.toolAnnotations?.overrides?.[toolName];
+
+  if (override) {
+    if (override.readOnlyHint !== undefined) resolved.readOnlyHint = override.readOnlyHint;
+
+    if (override.destructiveHint !== undefined) resolved.destructiveHint = override.destructiveHint;
+
+    if (override.idempotentHint !== undefined) resolved.idempotentHint = override.idempotentHint;
+
+    if (override.openWorldHint !== undefined) resolved.openWorldHint = override.openWorldHint;
+  }
+
+  return resolved;
+}
 
 export type ToolContent =
   | { type: "text"; text: string }

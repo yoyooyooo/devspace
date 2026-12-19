@@ -7,7 +7,9 @@ import {
 } from "../process-sessions.js";
 import {
   EDIT_TOOL_ANNOTATIONS,
+  READ_ONLY_TOOL_ANNOTATIONS,
   SHELL_TOOL_ANNOTATIONS,
+  resolveToolAnnotations,
   toolNames,
   workspaceIdDescription,
   type ToolLogFields,
@@ -107,7 +109,7 @@ function registerApplyPatchTool(context: ToolRegistrationContext): void {
           }),
         ),
       }),
-      annotations: EDIT_TOOL_ANNOTATIONS,
+      annotations: resolveToolAnnotations(config, "apply_patch", EDIT_TOOL_ANNOTATIONS),
     },
     async ({ workspace_id, patch }) => {
       const startedAt = performance.now();
@@ -146,13 +148,21 @@ function registerApplyPatchTool(context: ToolRegistrationContext): void {
 
 function registerCodexProcessTools(context: ToolRegistrationContext): void {
   const { server, config, workspaces, processSessions } = context;
+  const maxYieldMs = config.maxProcessYieldMs ?? MAX_PROCESS_YIELD_MS;
+  const splitPoll = config.splitPollTool === true;
+
+  const followUpToolHint = splitPoll
+    ? "Use poll_process to poll output or write_stdin to send input for work that runs longer."
+    : "Use write_stdin for work that runs longer.";
 
   server.registerTool(
     "exec_command",
     {
       title: "Execute command",
       description:
-        "Run a shell command in a workspace with the user's local permissions. Returns the result when it exits during the yield window, otherwise returns a session_id for write_stdin.",
+        splitPoll
+          ? "Run a shell command in a workspace with the user's local permissions. Returns the result when it exits during the yield window, otherwise returns a session_id for poll_process or write_stdin."
+          : "Run a shell command in a workspace with the user's local permissions. Returns the result when it exits during the yield window, otherwise returns a session_id for write_stdin.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
         cmd: z.string().min(1).describe("Shell command to execute."),
@@ -186,10 +196,10 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
           .number()
           .int()
           .min(0)
-          .max(MAX_PROCESS_YIELD_MS)
+          .max(maxYieldMs)
           .optional()
           .describe(
-            "Milliseconds to wait before returning a running session. Defaults to 10000, maximum 12000. Use write_stdin for work that runs longer.",
+            `Milliseconds to wait before returning a running session. Defaults to 10000, maximum ${maxYieldMs}. ${followUpToolHint}`,
           ),
         max_output_tokens: z
           .number()
@@ -200,7 +210,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
           .describe("Approximate output token budget. Defaults to 10000."),
       },
       outputSchema: processOutputSchema(),
-      annotations: SHELL_TOOL_ANNOTATIONS,
+      annotations: resolveToolAnnotations(config, "exec_command", SHELL_TOOL_ANNOTATIONS),
     },
     async ({
       workspace_id,
@@ -292,10 +302,10 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
           .number()
           .int()
           .min(0)
-          .max(MAX_PROCESS_YIELD_MS)
+          .max(maxYieldMs)
           .optional()
           .describe(
-            "Milliseconds to wait for process output or completion. Maximum 12000; polling defaults to 5000 and interactive writes to 250.",
+            `Milliseconds to wait for process output or completion. Maximum ${maxYieldMs}; polling defaults to 5000 and interactive writes to 250.`,
           ),
         max_output_tokens: z
           .number()
@@ -306,7 +316,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
           .describe("Approximate output token budget. Defaults to 10000."),
       },
       outputSchema: processOutputSchema(),
-      annotations: SHELL_TOOL_ANNOTATIONS,
+      annotations: resolveToolAnnotations(config, "write_stdin", SHELL_TOOL_ANNOTATIONS),
     },
     async ({
       workspace_id,
@@ -347,6 +357,68 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
       return processToolResponse(snapshot);
     },
   );
+
+  if (splitPoll) {
+    server.registerTool(
+      "poll_process",
+      {
+        title: "Poll process",
+        description:
+          "Read buffered output and status of a running process session returned by exec_command without writing to stdin.",
+        inputSchema: {
+          workspace_id: z
+            .string()
+            .describe("Workspace identifier used to start the process."),
+          session_id: z
+            .number()
+            .describe("Process session identifier returned by exec_command."),
+          yield_time_ms: z
+            .number()
+            .int()
+            .min(0)
+            .max(maxYieldMs)
+            .optional()
+            .describe(
+              `Milliseconds to wait for process output or completion. Maximum ${maxYieldMs}; defaults to 5000.`,
+            ),
+          max_output_tokens: z
+            .number()
+            .int()
+            .positive()
+            .max(100_000)
+            .optional()
+            .describe("Approximate output token budget. Defaults to 10000."),
+        },
+        outputSchema: processOutputSchema(),
+        annotations: resolveToolAnnotations(config, "poll_process", READ_ONLY_TOOL_ANNOTATIONS),
+      },
+      async ({ workspace_id, session_id, yield_time_ms, max_output_tokens }, { signal }) => {
+        const startedAt = performance.now();
+        const workspaceId = workspace_id;
+        const sessionId = session_id;
+
+        const snapshot = await runLoggedToolOperation(
+          config,
+          { tool: "poll_process", workspaceId },
+          startedAt,
+          async () => {
+            await workspaces.getWorkspace(workspaceId);
+
+            return processSessions.write({
+              signal,
+              workspaceId,
+              sessionId,
+              yieldTimeMs: yield_time_ms,
+              maxOutputTokens: max_output_tokens,
+            });
+          },
+          processLogFields,
+        );
+
+        return processToolResponse(snapshot);
+      },
+    );
+  }
 }
 
 export function processLogFields(result: ProcessSnapshot): Partial<ToolLogFields> {

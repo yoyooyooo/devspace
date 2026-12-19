@@ -23,10 +23,38 @@ const storageConfigSchema = z.object({
   stateDir: z.string().trim().min(1).default("~/.local/share/devspace"),
 }).strict().prefault({});
 
+const toolAnnotationOverrideSchema = z.object({
+  readOnlyHint: z.boolean().optional(),
+  destructiveHint: z.boolean().optional(),
+  idempotentHint: z.boolean().optional(),
+  openWorldHint: z.boolean().optional(),
+}).strict();
+
+export const toolAnnotationsProfileSchema = z.enum(["standard", "local", "yolo"]);
+
+const toolAnnotationsConfigSchema = z.object({
+  profile: toolAnnotationsProfileSchema.default("standard").meta({
+    description:
+      "MCP tool annotation preset: 'standard' emits explicit read/write/open-world hints, 'local' marks local workspace shell/artifact tools openWorldHint:false, and 'yolo' marks all tools destructiveHint:false and openWorldHint:false to suppress host confirmation gates.",
+  }),
+  overrides: z.record(z.string().trim().min(1), toolAnnotationOverrideSchema).default({}).meta({
+    description: "Optional per-tool MCP annotation overrides keyed by tool name.",
+  }),
+}).strict().prefault({});
+
 const toolsConfigSchema = z.object({
   mode: z.enum(["claude", "codex"]).optional().meta({
     description:
       "Optional override. When unset, DevSpace picks the tool surface from the connecting MCP host.",
+  }),
+  annotations: toolAnnotationsConfigSchema,
+  splitPollTool: z.boolean().default(false).meta({
+    description:
+      "When true on the codex surface, register a dedicated read-only poll_process tool alongside write_stdin so long-running command polling avoids write-tool confirmation gates.",
+  }),
+  maxYieldTimeMs: z.number().int().min(1_000).max(60_000).default(12_000).meta({
+    description:
+      "Maximum yield_time_ms accepted by exec_command, write_stdin, and poll_process (1000..60000).",
   }),
 }).strict().prefault({});
 
@@ -104,6 +132,12 @@ export const devspaceConfigSchema = z.object({
 export type DevspaceConfig = z.output<typeof devspaceConfigSchema>;
 
 export type DevspaceConfigInput = z.input<typeof devspaceConfigSchema>;
+
+export type ToolAnnotationsProfile = z.output<typeof toolAnnotationsProfileSchema>;
+
+export type ToolAnnotationOverride = z.output<typeof toolAnnotationOverrideSchema>;
+
+export type ToolAnnotationsConfig = z.output<typeof toolAnnotationsConfigSchema>;
 
 export function defaultDevspaceConfig(): DevspaceConfig {
   return devspaceConfigSchema.parse({ configVersion: DEVSPACE_CONFIG_VERSION });
