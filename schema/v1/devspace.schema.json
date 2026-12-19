@@ -80,6 +80,11 @@
           "default": "~/.devspace/worktrees",
           "type": "string",
           "minLength": 1
+        },
+        "startupPrune": {
+          "default": false,
+          "description": "When true, prune managed worktrees unused for 3 days during `devspace serve` startup. Defaults to false so external lifecycle controllers govern worktree retirement.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false

@@ -17,6 +17,10 @@ const serverConfigSchema = z.object({
 const workspacesConfigSchema = z.object({
   allowedRoots: z.array(z.string().trim().min(1)).default([]),
   worktreeRoot: z.string().trim().min(1).default("~/.devspace/worktrees"),
+  startupPrune: z.boolean().default(false).meta({
+    description:
+      "When true, prune managed worktrees unused for 3 days during `devspace serve` startup. Defaults to false so external lifecycle controllers govern worktree retirement.",
+  }),
 }).strict().prefault({});
 
 const storageConfigSchema = z.object({

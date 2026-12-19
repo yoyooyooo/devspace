@@ -28,6 +28,7 @@ export interface ServerConfig extends AgentConfig {
   oauth: OAuthConfig;
   allowedHosts: string[];
   publicBaseUrl: string;
+  startupWorktreePrune: boolean;
   /** Explicit `tools.mode`; when set it wins over host detection. */
   toolSurfaceOverride: "claude" | "codex" | undefined;
   toolAnnotations?: ToolAnnotationsConfig;
@@ -106,6 +107,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     },
     allowedHosts: normalizeAllowedHosts(derivedAllowedHosts),
     publicBaseUrl,
+    startupWorktreePrune: stored.workspaces.startupPrune,
     toolSurfaceOverride: stored.tools.mode,
     toolAnnotations: stored.tools.annotations,
     splitPollTool: stored.tools.splitPollTool,
