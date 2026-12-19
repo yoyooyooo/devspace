@@ -102,7 +102,7 @@ export interface ProcessSessionManagerOptions {
 }
 
 function boundedInteger(value: number | undefined, fallback: number, maximum: number): number {
-  if (value === undefined) return fallback;
+  if (value === undefined) return Math.min(fallback, maximum);
 
   if (!Number.isFinite(value) || value < 0) {
     throw new Error("Duration and output limits must be non-negative.");

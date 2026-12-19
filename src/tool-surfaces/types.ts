@@ -31,6 +31,13 @@ export const READ_ONLY_TOOL_ANNOTATIONS: ToolAnnotations = {
   openWorldHint: false,
 };
 
+export const POLL_TOOL_ANNOTATIONS: ToolAnnotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+};
+
 export const WRITE_TOOL_ANNOTATIONS: ToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: true,

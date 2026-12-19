@@ -200,7 +200,7 @@ test("splitPollTool exposes read-only poll_process and maxYieldTimeMs raises yie
   assert.deepEqual(pollTool.annotations, {
     readOnlyHint: true,
     destructiveHint: false,
-    idempotentHint: true,
+    idempotentHint: false,
     openWorldHint: false,
   });
 

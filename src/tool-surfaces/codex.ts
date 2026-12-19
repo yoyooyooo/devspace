@@ -7,7 +7,7 @@ import {
 } from "../process-sessions.js";
 import {
   EDIT_TOOL_ANNOTATIONS,
-  READ_ONLY_TOOL_ANNOTATIONS,
+  POLL_TOOL_ANNOTATIONS,
   SHELL_TOOL_ANNOTATIONS,
   resolveToolAnnotations,
   toolNames,
@@ -390,7 +390,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
             .describe("Approximate output token budget. Defaults to 10000."),
         },
         outputSchema: processOutputSchema(),
-        annotations: resolveToolAnnotations(config, "poll_process", READ_ONLY_TOOL_ANNOTATIONS),
+        annotations: resolveToolAnnotations(config, "poll_process", POLL_TOOL_ANNOTATIONS),
       },
       async ({ workspace_id, session_id, yield_time_ms, max_output_tokens }, { signal }) => {
         const startedAt = performance.now();
