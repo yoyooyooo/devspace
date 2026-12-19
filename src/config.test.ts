@@ -28,6 +28,7 @@ test("an empty config dir loads secure-by-default server config", (t) => {
   assert.equal(defaults.host, "127.0.0.1");
   assert.deepEqual(defaults.allowedRoots, [process.cwd()]);
   assert.deepEqual(defaults.allowedHosts, ["localhost", "127.0.0.1", "::1"]);
+  assert.equal(defaults.startupWorktreePrune, false);
   assert.equal(defaults.experimentalCodeMode, false);
   assert.equal(defaults.artifactsEnabled, false);
   assert.equal(defaults.subagents.enabled, false);
@@ -58,6 +59,7 @@ test("the config file and persisted auth configure the server, and the env owner
     workspaces: {
       allowedRoots: ["~/work"],
       worktreeRoot: "~/trees",
+      startupPrune: true,
     },
     storage: { stateDir: "~/state" },
     tools: { mode: "claude" },
@@ -106,6 +108,7 @@ test("the config file and persisted auth configure the server, and the env owner
   assert.equal(configured.uiEnabled, false);
   assert.equal(configured.stateDir, resolve(homedir(), "state"));
   assert.equal(configured.worktreeRoot, resolve(homedir(), "trees"));
+  assert.equal(configured.startupWorktreePrune, true);
   assert.equal(configured.artifactsEnabled, true);
   assert.equal(configured.artifactMaxFileBytes, 321);
   assert.equal(configured.skillsEnabled, false);

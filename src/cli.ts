@@ -492,7 +492,11 @@ function printInteractiveInitResult(result: InitResult): void {
 
 async function serve(): Promise<void> {
   const config = loadConfig();
-  await runStartupWorktreeCleanup(config);
+
+  if (config.startupWorktreePrune) {
+    await runStartupWorktreeCleanup(config);
+  }
+
   const { configureHttpServer, createServer } = await import("./server.js");
   const { workspaceWebUrl } = await import("./workspace-web.js");
   const { app, close, localAgentProviders } = createServer(config);
