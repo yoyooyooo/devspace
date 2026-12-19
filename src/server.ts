@@ -79,7 +79,11 @@ import {
   workspaceAppDescriptorMeta,
 } from "./tool-surfaces/shared.js";
 import {
+  CANCEL_TOOL_ANNOTATIONS,
+  READ_ONLY_TOOL_ANNOTATIONS,
+  SHELL_TOOL_ANNOTATIONS,
   WORKSPACE_APP_URI,
+  resolveToolAnnotations,
   toolNames,
   workspaceIdDescription,
   type ToolContent,
@@ -586,7 +590,7 @@ function registerMcpSurface(
         } : undefined),
       },
       ...workspaceAppDescriptorMeta(config),
-      annotations: { readOnlyHint: true },
+      annotations: resolveToolAnnotations(config, toolNames.openWorkspace, READ_ONLY_TOOL_ANNOTATIONS),
     },
     async ({ path, mode, base_ref }, { _meta }) => {
       const startedAt = performance.now();
@@ -836,7 +840,7 @@ function registerMcpSurface(
           .describe("Maximum number of lines to read."),
       },
       outputSchema: resultOutputSchema(),
-      annotations: { readOnlyHint: true },
+      annotations: resolveToolAnnotations(config, toolNames.read, READ_ONLY_TOOL_ANNOTATIONS),
     },
     async ({ workspace_id, ...input }) => {
       const startedAt = performance.now();
@@ -884,7 +888,7 @@ function registerMcpSurface(
   });
 
   if (codeModeExecutions) {
-    registerCodeModeTools(registrationTarget, workspaces, codeModeExecutions);
+    registerCodeModeTools(registrationTarget, config, workspaces, codeModeExecutions);
   }
 
   registerAppTool(
@@ -902,7 +906,7 @@ function registerMcpSurface(
         review_ref: z.string().regex(/^[0-9a-f]{40,64}$/),
       }),
       ...workspaceAppDescriptorMeta(config),
-      annotations: { readOnlyHint: true },
+      annotations: resolveToolAnnotations(config, "show_changes", READ_ONLY_TOOL_ANNOTATIONS),
     },
     async ({ workspace_id }, { _meta }) => {
       const startedAt = performance.now();
@@ -986,6 +990,7 @@ function executionResponse(snapshot: ExecutionSnapshot) {
 
 function registerCodeModeTools(
   target: McpRegistrationTarget,
+  config: ServerConfig,
   workspaces: WorkspaceRegistry,
   executions: CodeModeExecutions,
 ): void {
@@ -1014,6 +1019,7 @@ function registerCodeModeTools(
       yield_time_ms: yieldSchema,
     },
     outputSchema,
+    annotations: resolveToolAnnotations(config, "execute", SHELL_TOOL_ANNOTATIONS),
   }, async ({ workspace_id, code, yield_time_ms }) => {
     await workspaces.getWorkspace(workspace_id);
 
@@ -1028,7 +1034,7 @@ function registerCodeModeTools(
       yield_time_ms: yieldSchema,
     },
     outputSchema,
-    annotations: { readOnlyHint: true },
+    annotations: resolveToolAnnotations(config, "poll_execution", READ_ONLY_TOOL_ANNOTATIONS),
   }, async ({ workspace_id, execution_id, yield_time_ms }) => {
     await workspaces.getWorkspace(workspace_id);
 
@@ -1039,6 +1045,7 @@ function registerCodeModeTools(
     description: "Request cancellation of a running JavaScript execution and owned subprocesses.",
     inputSchema: { workspace_id: z.string(), execution_id: z.string() },
     outputSchema,
+    annotations: resolveToolAnnotations(config, "cancel_execution", CANCEL_TOOL_ANNOTATIONS),
   }, async ({ workspace_id, execution_id }) => {
     await workspaces.getWorkspace(workspace_id);
 
@@ -1118,7 +1125,11 @@ export function createServer(
   const workspaceStore = createWorkspaceStore(config.stateDir);
   const workspaces = new WorkspaceRegistry(config, workspaceStore);
   const reviewCheckpoints = createReviewCheckpointManager();
-  const processSessions = new ProcessSessionManager();
+
+  const processSessions = new ProcessSessionManager({
+    maxYieldTimeMs: config.maxProcessYieldMs,
+  });
+
   const codeModeRegistry = config.experimentalCodeMode ? new CodeModeRegistry() : undefined;
   const codeModeExecutions = codeModeRegistry ? new CodeModeExecutions(codeModeRegistry, processSessions) : undefined;
   const toolActivities = new ToolActivityTracker();

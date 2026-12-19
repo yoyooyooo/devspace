@@ -26,14 +26,11 @@ import {
   type IncomingArtifactAdapter,
 } from "./incoming-artifacts.js";
 import { logEvent } from "./logger.js";
+import {
+  ARTIFACT_TOOL_ANNOTATIONS,
+  resolveToolAnnotations,
+} from "./tool-surfaces/types.js";
 import type { WorkspaceRegistry } from "./workspaces.js";
-
-const ARTIFACT_WRITE_ANNOTATIONS = {
-  readOnlyHint: false,
-  destructiveHint: false,
-  idempotentHint: false,
-  openWorldHint: true,
-};
 
 const NO_FOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 const DIRECTORY_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | NO_FOLLOW;
@@ -114,7 +111,7 @@ export function registerArtifactTools(
         path: z.string(),
       },
       _meta: { "openai/fileParams": ["file"] },
-      annotations: ARTIFACT_WRITE_ANNOTATIONS,
+      annotations: resolveToolAnnotations(config, "download_artifact", ARTIFACT_TOOL_ANNOTATIONS),
     },
     async (input) => executeArtifactTool(config, input, async () => {
       const workspace = await workspaces.getWorkspace(input.workspace_id);

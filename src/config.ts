@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { expandHomePath } from "./roots.js";
+import type { ToolAnnotationsConfig } from "./config-schema.js";
 import type { LoggingConfig } from "./logger.js";
 import type { OAuthConfig } from "./oauth-provider.js";
 import { devspaceAgentsDir, devspaceSkillsDir, loadDevspaceFiles, type DevspaceFiles } from "./user-config.js";
@@ -29,6 +30,9 @@ export interface ServerConfig extends AgentConfig {
   publicBaseUrl: string;
   /** Explicit `tools.mode`; when set it wins over host detection. */
   toolSurfaceOverride: "claude" | "codex" | undefined;
+  toolAnnotations?: ToolAnnotationsConfig;
+  splitPollTool?: boolean;
+  maxProcessYieldMs?: number;
   experimentalCodeMode: boolean;
   uiEnabled: boolean;
   activity: { enabled: boolean; maxTurns: number };
@@ -103,6 +107,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     allowedHosts: normalizeAllowedHosts(derivedAllowedHosts),
     publicBaseUrl,
     toolSurfaceOverride: stored.tools.mode,
+    toolAnnotations: stored.tools.annotations,
+    splitPollTool: stored.tools.splitPollTool,
+    maxProcessYieldMs: stored.tools.maxYieldTimeMs,
     experimentalCodeMode: env.DEVSPACE_EXPERIMENTAL_CODE_MODE === "1",
     uiEnabled: stored.ui.enabled,
     activity: stored.activity,

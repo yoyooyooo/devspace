@@ -8,6 +8,7 @@ import {
   EDIT_TOOL_ANNOTATIONS,
   SHELL_TOOL_ANNOTATIONS,
   WRITE_TOOL_ANNOTATIONS,
+  resolveToolAnnotations,
   toolNames,
   workspaceIdDescription,
   type ToolInstructionContext,
@@ -54,7 +55,7 @@ function registerClaudeMutationTools(context: ToolRegistrationContext): void {
         content: z.string().describe("Complete new file content."),
       },
       outputSchema: resultOutputSchema(),
-      annotations: WRITE_TOOL_ANNOTATIONS,
+      annotations: resolveToolAnnotations(config, toolNames.write, WRITE_TOOL_ANNOTATIONS),
     },
     async ({ workspace_id, ...input }) => {
       const startedAt = performance.now();
@@ -122,7 +123,7 @@ function registerClaudeMutationTools(context: ToolRegistrationContext): void {
       outputSchema: resultOutputSchema({
         status: z.literal("applied"),
       }),
-      annotations: EDIT_TOOL_ANNOTATIONS,
+      annotations: resolveToolAnnotations(config, toolNames.edit, EDIT_TOOL_ANNOTATIONS),
     },
     async ({ workspace_id, edits, ...input }) => {
       const startedAt = performance.now();
@@ -206,7 +207,7 @@ function registerShellTool(context: ToolRegistrationContext): void {
           .describe("Timeout in seconds. Defaults to 30, max 300."),
       },
       outputSchema: resultOutputSchema(),
-      annotations: SHELL_TOOL_ANNOTATIONS,
+      annotations: resolveToolAnnotations(config, toolNames.shell, SHELL_TOOL_ANNOTATIONS),
     },
     async ({ workspace_id, working_directory, ...input }) => {
       const startedAt = performance.now();

@@ -107,6 +107,62 @@
             "claude",
             "codex"
           ]
+        },
+        "annotations": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "profile": {
+              "default": "standard",
+              "description": "MCP tool annotation preset: 'standard' emits explicit read/write/open-world hints, 'local' marks local workspace shell/artifact tools openWorldHint:false, and 'yolo' marks all tools destructiveHint:false and openWorldHint:false to suppress host confirmation gates.",
+              "type": "string",
+              "enum": [
+                "standard",
+                "local",
+                "yolo"
+              ]
+            },
+            "overrides": {
+              "default": {},
+              "description": "Optional per-tool MCP annotation overrides keyed by tool name.",
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "minLength": 1
+              },
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "readOnlyHint": {
+                    "type": "boolean"
+                  },
+                  "destructiveHint": {
+                    "type": "boolean"
+                  },
+                  "idempotentHint": {
+                    "type": "boolean"
+                  },
+                  "openWorldHint": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "splitPollTool": {
+          "default": false,
+          "description": "When true on the codex surface, register a dedicated read-only poll_process tool alongside write_stdin so long-running command polling avoids write-tool confirmation gates.",
+          "type": "boolean"
+        },
+        "maxYieldTimeMs": {
+          "default": 12000,
+          "description": "Maximum yield_time_ms accepted by exec_command, write_stdin, and poll_process (1000..60000).",
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 60000
         }
       },
       "additionalProperties": false
