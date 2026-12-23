@@ -62,15 +62,74 @@ const SECRET_KEY_PATTERN = [
   "password",
 ].join("|");
 
+const UNQUOTED_AUTH_VALUE_PATTERN = `(?:\\\\(?!["'])|[^\\s"',;)}\\]\\\\])+`;
+
 const AUTHORIZATION_SCHEME_PATTERN = new RegExp(
-  `\\b(authorization\\\\?["']?\\s*[:=]\\s*\\\\?["']?)(?:bearer|basic|token|digest)\\s+(?:${QUOTED_SECRET_VALUE_PATTERN}|[^\\s"',;)}\\]\\\\]+)`,
+  `\\b(authorization\\\\?["']?\\s*[:=]\\s*\\\\?["']?)(?:bearer|basic|token|digest)\\s+(?:${QUOTED_SECRET_VALUE_PATTERN}|${UNQUOTED_AUTH_VALUE_PATTERN})`,
   "gi",
 );
 
 const BEARER_TOKEN_PATTERN = new RegExp(
-  `\\b((?:bearer\\s+(?!TOKEN(?=['"\\s,.;)\\\\]|$))|basic\\s+))(?:${QUOTED_SECRET_VALUE_PATTERN}|[^\\s"',;)}\\]\\\\]+)`,
+  `\\b(bearer\\s+(?!TOKEN(?=['"\\s,.;)]|\\\\["']|$)))(?:${QUOTED_SECRET_VALUE_PATTERN}|${UNQUOTED_AUTH_VALUE_PATTERN})`,
   "gi",
 );
+
+const BASIC_CREDENTIAL_PATTERN = new RegExp(
+  `\\b(basic\\s+)(${QUOTED_SECRET_VALUE_PATTERN}|${UNQUOTED_AUTH_VALUE_PATTERN})`,
+  "gi",
+);
+
+const BASIC_AUTH_PARAM_PATTERN =
+  /^(?:realm|charset|error|error_description|error_uri|scope)=/i;
+
+const BASIC_SKIP_PARAM_PATTERN = new RegExp(
+  `^(?:realm|charset|error|error_description|error_uri|scope|code|${SECRET_KEY_PATTERN})=$`,
+  "i",
+);
+
+const BASIC_BASE64_PAYLOAD_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+const BASIC_TOKEN_LIKE_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+const BASIC_PROSE_WORDS = new Set([
+  "auth",
+  "authentication",
+  "authorization",
+  "credentials",
+  "credential",
+  "scheme",
+  "header",
+  "headers",
+  "token",
+  "tokens",
+  "secret",
+  "password",
+  "error",
+  "errors",
+  "mode",
+  "flow",
+  "access",
+  "login",
+  "client",
+  "user",
+  "realm",
+  "oauth",
+  "http",
+  "https",
+  "digest",
+  "bearer",
+  "required",
+  "failed",
+  "missing",
+  "invalid",
+  "denied",
+  "rejected",
+  "disabled",
+  "enabled",
+  "supported",
+  "unsupported",
+  "allowed",
+  "only",
+]);
 
 const SECRET_ASSIGNMENT_PATTERN = new RegExp(
   `\\b(${SECRET_KEY_PATTERN})(\\\\?["']?\\s*[:=]\\s*)(?:${QUOTED_SECRET_VALUE_PATTERN}|[^\\s"',;&)#}\\]]+)`,
@@ -112,9 +171,13 @@ export function recordOAuthError(
 }
 
 export function isOAuthEndpointPath(path: string): boolean {
-  const normalized = (path.length > 1 ? path.replace(/\/+$/, "") : path).toLowerCase();
+  let end = path.length;
 
-  return OAUTH_ENDPOINT_PATHS.has(normalized);
+  while (end > 1 && path.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+
+  return OAUTH_ENDPOINT_PATHS.has(path.slice(0, end).toLowerCase());
 }
 
 export function shouldLogOAuthError(path: string, statusCode: number): boolean {
@@ -202,9 +265,9 @@ export function extractErrorFromSendBody(
   if (body === undefined || body === null) return undefined;
 
   if (Buffer.isBuffer(body)) {
-    const text = body.subarray(0, MAX_INSPECTED_BUFFER_BYTES).toString("utf8");
+    if (body.byteLength > MAX_INSPECTED_BUFFER_BYTES) return undefined;
 
-    return extractErrorFromTextBody(text, contentType);
+    return extractErrorFromTextBody(body.toString("utf8"), contentType);
   }
 
   if (isJsonString(body)) {
@@ -334,6 +397,9 @@ function sanitizeOAuthText(raw: string, maxLength: number): string {
   const redacted = singleLine
     .replace(AUTHORIZATION_SCHEME_PATTERN, `$1${REDACTED}`)
     .replace(BEARER_TOKEN_PATTERN, `$1${REDACTED}`)
+    .replace(BASIC_CREDENTIAL_PATTERN, (match, prefix: string, value: string) =>
+      isLikelyStandaloneBasicCredential(value) ? `${prefix}${REDACTED}` : match,
+    )
     .replace(SECRET_ASSIGNMENT_PATTERN, `$1$2${REDACTED}`)
     .replace(CODE_PARAM_PATTERN, `$1${REDACTED}`)
     .replace(JWT_PATTERN, REDACTED)
@@ -346,6 +412,85 @@ function sanitizeOAuthText(raw: string, maxLength: number): string {
   }
 
   return redacted;
+}
+
+function isLikelyStandaloneBasicCredential(value: string): boolean {
+  if (
+    value.startsWith('"') ||
+    value.startsWith("'") ||
+    value.startsWith('\\"') ||
+    value.startsWith("\\'")
+  ) {
+    return true;
+  }
+
+  if (BASIC_AUTH_PARAM_PATTERN.test(value)) {
+    return false;
+  }
+
+  let end = value.length;
+
+  while (end > 0) {
+    const code = value.charCodeAt(end - 1);
+
+    // Strip trailing sentence punctuation: '.', ':', '!', '?'
+    if (code === 46 || code === 58 || code === 33 || code === 63) {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+
+  const core = end === value.length ? value : value.slice(0, end);
+
+  if (!core) return false;
+
+  if (core.length <= 20 && BASIC_PROSE_WORDS.has(core.toLowerCase())) {
+    return false;
+  }
+
+  if (core.includes("\\")) {
+    return true;
+  }
+
+  if (core.includes("://")) {
+    return false;
+  }
+
+  if (core.includes(":")) {
+    return true;
+  }
+
+  if (!BASIC_BASE64_PAYLOAD_PATTERN.test(core)) {
+    return (
+      BASIC_TOKEN_LIKE_PATTERN.test(core) &&
+      core.length >= 6 &&
+      /[0-9]/.test(core) &&
+      /[A-Za-z]/.test(core)
+    );
+  }
+
+  if (core.endsWith("=")) {
+    if (core.length < 4 || core.length % 4 !== 0 || BASIC_SKIP_PARAM_PATTERN.test(core)) {
+      return false;
+    }
+  }
+
+  if (/[0-9+/=]/.test(core)) {
+    return core.length >= 4 && /[A-Za-z+/=]/.test(core);
+  }
+
+  if (
+    core.length < 8 ||
+    /^[a-z]+$/.test(core) ||
+    /^[A-Z]+$/.test(core) ||
+    /^[A-Z][a-z]+$/.test(core) ||
+    PASCAL_OR_CAMEL_WORDS_PATTERN.test(core)
+  ) {
+    return false;
+  }
+
+  return true;
 }
 
 function isHighEntropyTokenFragment(candidate: string): boolean {
