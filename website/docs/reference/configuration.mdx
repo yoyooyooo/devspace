@@ -54,6 +54,7 @@ changes, including allowed roots. Changes on disk do not hot-reload.
     "accessTokenTtlSeconds": 3600,
     "refreshTokenTtlSeconds": 2592000,
     "refreshTokenGraceSeconds": 0,
+    "clientSecretExpirySeconds": 0,
     "scopes": ["devspace"],
     "allowedResourceUrls": [],
     "allowedRedirectHosts": ["chatgpt.com", "claude.ai", "claude.com", "localhost", "127.0.0.1"],
@@ -156,6 +157,14 @@ Anyone holding the rotated token can reuse it during the grace window. Leave
 this disabled unless you need it. Client, scope, resource, and revocation
 checks still apply.
 :::
+
+### Dynamically registered client secrets
+
+`clientSecretExpirySeconds` accepts non-negative integers. Following RFC 7591
+§3.2.1, the default `0` issues confidential client secrets that never expire
+(`client_secret_expires_at: 0`), while a positive integer sets the secret
+lifetime in seconds after registration. Public clients
+(`token_endpoint_auth_method: "none"`) do not receive a client secret.
 
 ## Environment
 

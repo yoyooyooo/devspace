@@ -29,6 +29,22 @@ test("oauth.refreshTokenGraceSeconds defaults to 0 and accepts integers from 0 t
   }
 });
 
+test("oauth.clientSecretExpirySeconds defaults to 0 and accepts non-negative integers", () => {
+  assert.equal(devspaceConfigSchema.parse({ configVersion: 1 }).oauth.clientSecretExpirySeconds, 0);
+
+  for (const clientSecretExpirySeconds of [0, 1, 60, 2_592_000]) {
+    assert.equal(devspaceConfigSchema.parse({
+      configVersion: 1, oauth: { clientSecretExpirySeconds },
+    }).oauth.clientSecretExpirySeconds, clientSecretExpirySeconds);
+  }
+
+  for (const clientSecretExpirySeconds of [-1, 1.5, "0", null]) {
+    assert.equal(devspaceConfigSchema.safeParse({
+      configVersion: 1, oauth: { clientSecretExpirySeconds },
+    }).success, false);
+  }
+});
+
 test("oauth.allowedResourceUrls accepts HTTPS and loopback HTTP URLs only", () => {
   for (const url of [
     "https://tunnel.example.com/v1/mcp/tunnel_123",
