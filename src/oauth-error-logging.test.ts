@@ -24,8 +24,22 @@ test("shouldLogOAuthError matches 401/403 everywhere and >=400 on OAuth endpoint
   assert.equal(isOAuthEndpointPath("/TOKEN"), true);
   assert.equal(isOAuthEndpointPath("/revoke"), true);
   assert.equal(isOAuthEndpointPath("/Revoke"), true);
+  assert.equal(isOAuthEndpointPath("/token///"), true);
+  assert.equal(isOAuthEndpointPath("/"), false);
+  assert.equal(isOAuthEndpointPath("///"), false);
   assert.equal(isOAuthEndpointPath("/mcp"), false);
   assert.equal(isOAuthEndpointPath("/MCP"), false);
+
+  const slashPath = `${"/".repeat(100_000)}a`;
+  const slashStartedAt = performance.now();
+  assert.equal(isOAuthEndpointPath(slashPath), false);
+  const slashElapsedMs = performance.now() - slashStartedAt;
+  assert.ok(
+    slashElapsedMs < 50,
+    `expected linear-time OAuth path check (<50ms), took ${slashElapsedMs.toFixed(2)}ms`,
+  );
+
+  assert.equal(isOAuthEndpointPath(`/token${"/".repeat(100_000)}`), true);
 
   assert.equal(shouldLogOAuthError("/mcp", 401), true);
   assert.equal(shouldLogOAuthError("/mcp", 403), true);
@@ -135,6 +149,7 @@ test("extractErrorFromJsonBody and extractErrorFromSendBody handle OAuth, JSON-R
     undefined,
   );
 
+  // Oversized Buffers are skipped uniformly across content types (matching oversized strings).
   const oversizedJsonBuffer = Buffer.from(
     JSON.stringify({ ok: false, padding: "x".repeat(3000) }),
     "utf8",
@@ -151,6 +166,18 @@ test("extractErrorFromJsonBody and extractErrorFromSendBody handle OAuth, JSON-R
   assert.equal(
     extractErrorFromSendBody(oversizedJsonBuffer),
     undefined,
+  );
+  assert.equal(
+    extractErrorFromSendBody(Buffer.from("x".repeat(2049), "utf8"), "text/plain; charset=utf-8"),
+    undefined,
+  );
+  assert.equal(
+    extractErrorFromSendBody(Buffer.from("x".repeat(2049), "utf8")),
+    undefined,
+  );
+  assert.deepEqual(
+    extractErrorFromSendBody(Buffer.from("x".repeat(2048), "utf8"), "text/plain; charset=utf-8"),
+    { description: "x".repeat(2048) },
   );
 
   // Oversized string responses are skipped to cap CPU and avoid truncation hazards.
@@ -189,7 +216,17 @@ test("sanitizeOAuthErrorDescription strips control chars, redacts secrets, keeps
   );
 
   assert.equal(
+    sanitizeOAuthErrorDescription("Authorization: Basic authentication failed"),
+    "Authorization: [REDACTED] failed",
+  );
+
+  assert.equal(
     sanitizeOAuthErrorDescription('{\\"authorization\\":\\"Bearer short_tok_123\\",\\"ok\\":false}'),
+    '{\\"authorization\\":\\"[REDACTED]\\",\\"ok\\":false}',
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription('{\\"authorization\\":\\"Bearer abc\\\\def123\\",\\"ok\\":false}'),
     '{\\"authorization\\":\\"[REDACTED]\\",\\"ok\\":false}',
   );
 
@@ -214,13 +251,84 @@ test("sanitizeOAuthErrorDescription strips control chars, redacts secrets, keeps
   );
 
   assert.equal(
+    sanitizeOAuthErrorDescription("Rejected Bearer \\short_secret for /mcp"),
+    "Rejected Bearer [REDACTED] for /mcp",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription("Rejected Bearer abc\\def123 for /mcp"),
+    "Rejected Bearer [REDACTED] for /mcp",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription('{\\"error\\":\\"Rejected Bearer abc\\\\def123\\"}'),
+    '{\\"error\\":\\"Rejected Bearer [REDACTED]\\"}',
+  );
+
+  assert.equal(
     sanitizeOAuthErrorDescription("Rejected Basic dXNlcjpwYXNz for /mcp"),
     "Rejected Basic [REDACTED] for /mcp",
   );
 
   assert.equal(
+    sanitizeOAuthErrorDescription('{\\"error\\":\\"Rejected Basic dXNlcjpzZWNyZXQ=\\"}'),
+    '{\\"error\\":\\"Rejected Basic [REDACTED]\\"}',
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription("Rejected Basic YWRtaW46cGFzcw== for /mcp"),
+    "Rejected Basic [REDACTED] for /mcp",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription('Basic "short_tok"'),
+    "Basic [REDACTED]",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription('Basic idToken="short_tok_123"'),
+    "Basic idToken=[REDACTED]",
+  );
+
+  assert.equal(
     sanitizeOAuthErrorDescription('Rejected Basic "dXNlcjpwYXNz" for /mcp'),
     "Rejected Basic [REDACTED] for /mcp",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription("Rejected Basic \\short_secret for /mcp"),
+    "Rejected Basic [REDACTED] for /mcp",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription("Rejected Basic abc\\def123 for /mcp"),
+    "Rejected Basic [REDACTED] for /mcp",
+  );
+
+  // Ordinary English prose after standalone "Basic" and WWW-Authenticate params are preserved.
+  assert.equal(
+    sanitizeOAuthErrorDescription("Basic authentication is not supported"),
+    "Basic authentication is not supported",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription("Basic auth failed"),
+    "Basic auth failed",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription("Basic credentials required"),
+    "Basic credentials required",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription("Basic scheme header error in Basic mode"),
+    "Basic scheme header error in Basic mode",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription('Basic realm="devspace"'),
+    'Basic realm="devspace"',
   );
 
   assert.equal(
@@ -314,7 +422,11 @@ test("sanitizeOAuthErrorDescription handles 100KB adversarial inputs in linear t
     `{\\"clientSecret\\":\\"${"\\".repeat(100_000)}`,
     `client_secret="${"a".repeat(100_000)}\\`,
     `Authorization: Bearer "${'\\"'.repeat(50_000)}`,
+    `Authorization: Bearer ${"\\".repeat(100_000)}"`,
     `Bearer "${'\\"'.repeat(50_000)}`,
+    `Bearer ${"\\".repeat(100_000)}`,
+    `Bearer ${"\\".repeat(100_000)}"`,
+    `Basic ${"\\".repeat(100_000)}`,
     `code="${"x".repeat(100_000)}`,
   ];
 
