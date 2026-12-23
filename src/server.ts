@@ -38,6 +38,7 @@ import {
   requestPath,
 } from "./logger.js";
 import { readFileTool } from "./pi-tools.js";
+import { attachOAuthErrorObserver, recordOAuthError } from "./oauth-error-logging.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
 import {
   compileMcpRegistrationSurface,
@@ -1234,6 +1235,10 @@ export function createServer(
     const shouldLogRequest = config.logging.requests
       && (config.logging.assets || !path.startsWith("/mcp-app-assets"));
 
+    const resolveOAuthError = shouldLogRequest
+      ? attachOAuthErrorObserver(res, path)
+      : undefined;
+
     let finished = false;
     res.locals.requestId = requestId;
 
@@ -1260,6 +1265,7 @@ export function createServer(
         durationMs: Math.round(performance.now() - startedAt),
         ...requestLogFields(req, config),
         ...optionalFields(path === "/mcp" ? rpcRequestLogFields(req.body) : undefined),
+        ...optionalFields(resolveOAuthError?.()),
       });
     });
 
@@ -1274,6 +1280,7 @@ export function createServer(
         durationMs: Math.round(performance.now() - startedAt),
         ...requestLogFields(req, config),
         ...optionalFields(path === "/mcp" ? rpcRequestLogFields(req.body) : undefined),
+        ...optionalFields(res.headersSent ? resolveOAuthError?.() : undefined),
       });
     });
 
@@ -1288,6 +1295,9 @@ export function createServer(
       resourceServerUrl,
       scopesSupported: config.oauth.scopes,
       resourceName: "DevSpace",
+      clientRegistrationOptions: {
+        clientSecretExpirySeconds: config.oauth.clientSecretExpirySeconds ?? 0,
+      },
     }),
   );
 
@@ -1333,6 +1343,7 @@ export function createServer(
     if (res.headersSent || res.destroyed) return;
 
     if (!req.auth?.resource || !oauthProvider.isResourceAllowed(req.auth.resource)) {
+      recordOAuthError(res, "invalid_oauth_resource", "Access token resource is not allowed");
       logEvent(config.logging, "warn", "auth_denied", {
         requestId,
         method: req.method,

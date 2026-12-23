@@ -10,6 +10,7 @@ import type {
   OAuthTokens,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { checkResourceAllowed, resourceUrlFromServerUrl } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
+import { recordOAuthError } from "./oauth-error-logging.js";
 import { SqliteOAuthClientsStore, SqliteOAuthStore } from "./oauth-store.js";
 
 export interface OAuthConfig {
@@ -17,6 +18,7 @@ export interface OAuthConfig {
   accessTokenTtlSeconds: number;
   refreshTokenTtlSeconds: number;
   refreshTokenGraceSeconds?: number;
+  clientSecretExpirySeconds?: number;
   scopes: string[];
   allowedResourceUrls: string[];
   allowedRedirectHosts: string[];
@@ -167,6 +169,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     const providedToken = String(res.req.body?.owner_token ?? "");
 
     if (!safeEquals(providedToken, this.config.ownerToken)) {
+      recordOAuthError(res, "access_denied", "The Owner password was not accepted.");
       res.status(401).setHeader("Content-Type", "text/html; charset=utf-8");
       res.send(
         formHtml({
@@ -266,8 +269,12 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
   async verifyAccessToken(token: string): Promise<AuthInfo> {
     const record = this.oauthStore.getAccessToken(hashToken(token));
 
-    if (!record || record.expiresAt < Math.floor(Date.now() / 1000)) {
-      throw new InvalidTokenError("Invalid or expired access token");
+    if (!record) {
+      throw new InvalidTokenError("Invalid access token");
+    }
+
+    if (record.expiresAt < Math.floor(Date.now() / 1000)) {
+      throw new InvalidTokenError("Token has expired");
     }
 
     return {
