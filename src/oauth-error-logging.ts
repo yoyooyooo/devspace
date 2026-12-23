@@ -12,6 +12,7 @@ const MAX_OAUTH_ERROR_CODE_LENGTH = 64;
 const MAX_OAUTH_ERROR_DESCRIPTION_LENGTH = 160;
 const MIN_HIGH_ENTROPY_TOKEN_LENGTH = 24;
 const MAX_INSPECTED_BUFFER_BYTES = 2048;
+const MAX_INSPECTED_STRING_LENGTH = 8192;
 const REDACTED = "[REDACTED]";
 
 const OAUTH_ENDPOINT_PATHS = new Set([
@@ -23,17 +24,63 @@ const OAUTH_ENDPOINT_PATHS = new Set([
 
 const OAUTH_ERROR_CODE_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
 
-const AUTHORIZATION_SCHEME_PATTERN =
-  /\b(authorization["']?\s*[:=]\s*["']?)(?:bearer|basic|token|digest)\s+[^\s"',;]+/gi;
+const ESCAPED_DOUBLE_QUOTED_VALUE =
+  '\\\\"(?:[^"\\\\]|\\\\(?:\\\\\\\\.|\\\\?[^"\\\\]))*(?:\\\\{0,2}"|\\\\{0,3}$)';
 
-const BEARER_TOKEN_PATTERN =
-  /\b(bearer\s+)(?!TOKEN(?=['"\s,.;)]|$))[^\s"',;]+/gi;
+const ESCAPED_SINGLE_QUOTED_VALUE =
+  "\\\\'(?:[^'\\\\]|\\\\(?:\\\\\\\\.|\\\\?[^'\\\\]))*(?:\\\\{0,2}'|\\\\{0,3}$)";
 
-const SECRET_ASSIGNMENT_PATTERN =
-  /\b(access_token|refresh_token|client_secret|owner_token|authorization_code|code_verifier|id_token|token|secret|password)(["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"',;&)]+)/gi;
+const DOUBLE_QUOTED_VALUE = '"(?:[^"\\\\]|\\\\.)*(?:"|\\\\?$)';
+const SINGLE_QUOTED_VALUE = "'(?:[^'\\\\]|\\\\.)*(?:'|\\\\?$)";
 
-const CODE_PARAM_PATTERN =
-  /\b(code=)(?:"[^"]*"|'[^']*'|[^\s"',;&)#]+)/gi;
+const QUOTED_SECRET_VALUE_PATTERN = [
+  ESCAPED_DOUBLE_QUOTED_VALUE,
+  ESCAPED_SINGLE_QUOTED_VALUE,
+  DOUBLE_QUOTED_VALUE,
+  SINGLE_QUOTED_VALUE,
+].join("|");
+
+const SECRET_KEY_PATTERN = [
+  "access_token",
+  "accessToken",
+  "refresh_token",
+  "refreshToken",
+  "client_secret",
+  "clientSecret",
+  "owner_token",
+  "ownerToken",
+  "api_key",
+  "apiKey",
+  "authorization_code",
+  "authorizationCode",
+  "code_verifier",
+  "codeVerifier",
+  "id_token",
+  "idToken",
+  "token",
+  "secret",
+  "password",
+].join("|");
+
+const AUTHORIZATION_SCHEME_PATTERN = new RegExp(
+  `\\b(authorization\\\\?["']?\\s*[:=]\\s*\\\\?["']?)(?:bearer|basic|token|digest)\\s+(?:${QUOTED_SECRET_VALUE_PATTERN}|[^\\s"',;)}\\]\\\\]+)`,
+  "gi",
+);
+
+const BEARER_TOKEN_PATTERN = new RegExp(
+  `\\b((?:bearer\\s+(?!TOKEN(?=['"\\s,.;)\\\\]|$))|basic\\s+))(?:${QUOTED_SECRET_VALUE_PATTERN}|[^\\s"',;)}\\]\\\\]+)`,
+  "gi",
+);
+
+const SECRET_ASSIGNMENT_PATTERN = new RegExp(
+  `\\b(${SECRET_KEY_PATTERN})(\\\\?["']?\\s*[:=]\\s*)(?:${QUOTED_SECRET_VALUE_PATTERN}|[^\\s"',;&)#}\\]]+)`,
+  "gi",
+);
+
+const CODE_PARAM_PATTERN = new RegExp(
+  `\\b(code\\\\?["']?\\s*=\\s*)(?:${QUOTED_SECRET_VALUE_PATTERN}|[^\\s"',;&)#}\\]]+)`,
+  "gi",
+);
 
 const JWT_PATTERN =
   /\b[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
@@ -65,7 +112,7 @@ export function recordOAuthError(
 }
 
 export function isOAuthEndpointPath(path: string): boolean {
-  const normalized = path.length > 1 ? path.replace(/\/+$/, "") : path;
+  const normalized = (path.length > 1 ? path.replace(/\/+$/, "") : path).toLowerCase();
 
   return OAUTH_ENDPOINT_PATHS.has(normalized);
 }
@@ -161,6 +208,8 @@ export function extractErrorFromSendBody(
   }
 
   if (isJsonString(body)) {
+    if (body.length > MAX_INSPECTED_STRING_LENGTH) return undefined;
+
     return extractErrorFromTextBody(body, contentType);
   }
 
@@ -246,11 +295,11 @@ function extractErrorFromTextBody(
     try {
       // SAFETY: JSON.parse output is immediately validated inside extractErrorFromJsonBody.
       const parsed = JSON.parse(trimmed) as WireInput;
-      const extracted = extractErrorFromJsonBody(parsed);
 
-      if (extracted) return extracted;
+      return extractErrorFromJsonBody(parsed);
     } catch {
-      // Fall through to plain-text handling for malformed JSON bodies.
+      // Never log malformed or truncated JSON fragments as plain-text descriptions.
+      return undefined;
     }
   }
 
