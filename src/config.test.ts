@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { loadAgentConfig, loadConfig } from "./config.js";
-import { writeDevspaceAuth, writeDevspaceConfig } from "./user-config.js";
+import { devspaceConfigPath, writeDevspaceAuth, writeDevspaceConfig } from "./user-config.js";
 
 const ownerToken = "test-owner-token-that-is-long-enough";
 
@@ -137,6 +137,30 @@ test("the config file and persisted auth configure the server, and the env owner
   });
 
   assert.equal(loadConfig(env).oauth.ownerToken, env.DEVSPACE_OAUTH_OWNER_TOKEN);
+});
+
+test("an existing config.jsonc with an oauth section omitting clientSecretExpirySeconds defaults it to 0", (t) => {
+  const { env } = serverConfigDir(t);
+
+  writeFileSync(
+    devspaceConfigPath(env),
+    `{
+  // Legacy v1 config without oauth.clientSecretExpirySeconds
+  "configVersion": 1,
+  "oauth": {
+    "accessTokenTtlSeconds": 1800,
+    "refreshTokenTtlSeconds": 86400,
+    "scopes": ["devspace"]
+  }
+}
+`,
+    "utf8",
+  );
+
+  const configured = loadConfig(env);
+  assert.equal(configured.oauth.accessTokenTtlSeconds, 1800);
+  assert.equal(configured.oauth.refreshTokenTtlSeconds, 86400);
+  assert.equal(configured.oauth.clientSecretExpirySeconds, 0);
 });
 
 test("server.trustProxy accepts loopback and rejects unsupported presets", (t) => {

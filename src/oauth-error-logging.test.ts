@@ -17,18 +17,27 @@ import {
 test("shouldLogOAuthError matches 401/403 everywhere and >=400 on OAuth endpoints", () => {
   assert.equal(isOAuthEndpointPath("/register"), true);
   assert.equal(isOAuthEndpointPath("/register/"), true);
+  assert.equal(isOAuthEndpointPath("/Register"), true);
   assert.equal(isOAuthEndpointPath("/authorize"), true);
+  assert.equal(isOAuthEndpointPath("/Authorize/"), true);
   assert.equal(isOAuthEndpointPath("/token"), true);
+  assert.equal(isOAuthEndpointPath("/TOKEN"), true);
   assert.equal(isOAuthEndpointPath("/revoke"), true);
+  assert.equal(isOAuthEndpointPath("/Revoke"), true);
   assert.equal(isOAuthEndpointPath("/mcp"), false);
+  assert.equal(isOAuthEndpointPath("/MCP"), false);
 
   assert.equal(shouldLogOAuthError("/mcp", 401), true);
   assert.equal(shouldLogOAuthError("/mcp", 403), true);
   assert.equal(shouldLogOAuthError("/mcp", 400), false);
   assert.equal(shouldLogOAuthError("/mcp", 200), false);
   assert.equal(shouldLogOAuthError("/token", 400), true);
+  assert.equal(shouldLogOAuthError("/TOKEN", 400), true);
   assert.equal(shouldLogOAuthError("/register", 429), true);
+  assert.equal(shouldLogOAuthError("/Register", 429), true);
   assert.equal(shouldLogOAuthError("/revoke", 500), true);
+  assert.equal(shouldLogOAuthError("/Revoke", 500), true);
+  assert.equal(shouldLogOAuthError("/Authorize", 400), true);
   assert.equal(shouldLogOAuthError("/token", 200), false);
   assert.equal(shouldLogOAuthError("/authorize", 302), false);
 });
@@ -101,6 +110,61 @@ test("extractErrorFromJsonBody and extractErrorFromSendBody handle OAuth, JSON-R
     extractErrorFromSendBody("<!doctype html><html><body>Unauthorized</body></html>", "text/html; charset=utf-8"),
     undefined,
   );
+
+  // Valid JSON without error/message fields must not fall back to raw body logging.
+  assert.equal(
+    extractErrorFromSendBody('{"ok":false,"detail":"opaque","client_secret":"s1"}', "application/json; charset=utf-8"),
+    undefined,
+  );
+  assert.equal(
+    extractErrorFromSendBody('{"ok":false,"detail":"opaque"}'),
+    undefined,
+  );
+  assert.equal(
+    extractErrorFromSendBody('["opaque"]', "application/problem+json"),
+    undefined,
+  );
+
+  // Malformed or oversized truncated JSON bodies must not leak raw prefixes.
+  assert.equal(
+    extractErrorFromSendBody('{"broken":', "application/problem+json"),
+    undefined,
+  );
+  assert.equal(
+    extractErrorFromSendBody('{"client_secret":"short123'),
+    undefined,
+  );
+
+  const oversizedJsonBuffer = Buffer.from(
+    JSON.stringify({ ok: false, padding: "x".repeat(3000) }),
+    "utf8",
+  );
+
+  assert.equal(
+    extractErrorFromSendBody(oversizedJsonBuffer, "application/json"),
+    undefined,
+  );
+  assert.equal(
+    extractErrorFromSendBody(oversizedJsonBuffer, "application/problem+json"),
+    undefined,
+  );
+  assert.equal(
+    extractErrorFromSendBody(oversizedJsonBuffer),
+    undefined,
+  );
+
+  // Oversized string responses are skipped to cap CPU and avoid truncation hazards.
+  assert.equal(
+    extractErrorFromSendBody("x".repeat(8193), "text/plain; charset=utf-8"),
+    undefined,
+  );
+  assert.equal(
+    extractErrorFromSendBody(
+      JSON.stringify({ error: "invalid_request", error_description: "x".repeat(8200) }),
+      "application/json",
+    ),
+    undefined,
+  );
 });
 
 test("sanitizeOAuthErrorDescription strips control chars, redacts secrets, keeps safe messages, and bounds length", () => {
@@ -125,8 +189,91 @@ test("sanitizeOAuthErrorDescription strips control chars, redacts secrets, keeps
   );
 
   assert.equal(
+    sanitizeOAuthErrorDescription('{\\"authorization\\":\\"Bearer short_tok_123\\",\\"ok\\":false}'),
+    '{\\"authorization\\":\\"[REDACTED]\\",\\"ok\\":false}',
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription('Authorization: Bearer "short_tok_123" failed'),
+    "Authorization: [REDACTED] failed",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription('Rejected Bearer "short_tok_123" for /mcp'),
+    "Rejected Bearer [REDACTED] for /mcp",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription('Rejected Bearer \\"short_tok_123\\" for /mcp'),
+    "Rejected Bearer [REDACTED] for /mcp",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription('Rejected Bearer "unclosed_tok_123'),
+    "Rejected Bearer [REDACTED]",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription("Rejected Basic dXNlcjpwYXNz for /mcp"),
+    "Rejected Basic [REDACTED] for /mcp",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription('Rejected Basic "dXNlcjpwYXNz" for /mcp'),
+    "Rejected Basic [REDACTED] for /mcp",
+  );
+
+  assert.equal(
     sanitizeOAuthErrorDescription("Invalid client_secret=supersecret123&code=abc987"),
     "Invalid client_secret=[REDACTED]&code=[REDACTED]",
+  );
+
+  // Escaped quotes, unclosed quotes, and camelCase / short secret keys are redacted.
+  assert.equal(
+    sanitizeOAuthErrorDescription('{\\"password\\":\\"shortdummy\\"}'),
+    '{\\"password\\":[REDACTED]}',
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription('{\\"client_secret\\":\\"short_sec_123\\",\\"error\\":\\"invalid_client\\"}'),
+    '{\\"client_secret\\":[REDACTED],\\"error\\":\\"invalid_client\\"}',
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription('{\\"clientSecret\\":\\"sec\\\\\\"inner\\",\\"ok\\":false}'),
+    '{\\"clientSecret\\":[REDACTED],\\"ok\\":false}',
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription('client_secret="unclosed secret value'),
+    "client_secret=[REDACTED]",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription("refreshToken='unclosed single value"),
+    "refreshToken=[REDACTED]",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription('{\\"accessToken\\":\\"truncated_tok_123'),
+    '{\\"accessToken\\":[REDACTED]',
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription('code="unclosed_code_123'),
+    "code=[REDACTED]",
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription('\\"code\\"=\\"abc987\\" and code=\\"xyz123\\"'),
+    '\\"code\\"=[REDACTED] and code=[REDACTED]',
+  );
+
+  assert.equal(
+    sanitizeOAuthErrorDescription(
+      "ownerToken=ow1 apiKey=ak1 api_key=ak2 authorizationCode=ac1 codeVerifier=cv1 idToken=id1",
+    ),
+    "ownerToken=[REDACTED] apiKey=[REDACTED] api_key=[REDACTED] authorizationCode=[REDACTED] codeVerifier=[REDACTED] idToken=[REDACTED]",
   );
 
   assert.equal(
@@ -156,6 +303,30 @@ test("sanitizeOAuthErrorDescription strips control chars, redacts secrets, keeps
   assert.ok(!sanitized.includes("ds_secret_probe"), sanitized);
   assert.ok(!sanitized.includes(probe), sanitized);
   assert.match(sanitized, /\[REDACTED\]|\.\.\.$/);
+});
+
+test("sanitizeOAuthErrorDescription handles 100KB adversarial inputs in linear time", () => {
+  // Warm up JIT and regex compilation before timing.
+  sanitizeOAuthErrorDescription('client_secret="warmup" Bearer "tok"');
+
+  const payloads = [
+    `client_secret="${'\\"'.repeat(50_000)}`,
+    `{\\"clientSecret\\":\\"${"\\".repeat(100_000)}`,
+    `client_secret="${"a".repeat(100_000)}\\`,
+    `Authorization: Bearer "${'\\"'.repeat(50_000)}`,
+    `Bearer "${'\\"'.repeat(50_000)}`,
+    `code="${"x".repeat(100_000)}`,
+  ];
+
+  for (const payload of payloads) {
+    const startedAt = performance.now();
+    const result = sanitizeOAuthErrorDescription(payload);
+    const elapsedMs = performance.now() - startedAt;
+
+    assert.ok(result);
+    assert.ok(result.includes("[REDACTED]"), result);
+    assert.ok(elapsedMs < 50, `expected linear-time redaction (<50ms), took ${elapsedMs.toFixed(2)}ms`);
+  }
 });
 
 test("attachOAuthErrorObserver preserves Express chaining, res.locals, streaming, and WWW-Authenticate fallbacks", async (t) => {

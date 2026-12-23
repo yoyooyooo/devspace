@@ -146,6 +146,7 @@ test("HTTP MCP enforces canonical and exact alias bearer resources", async (t) =
 
 test("POST /register defaults confidential client secrets to never expire and keeps public clients secretless", async (t) => {
   const baseSec = Math.floor(realDateNow() / 1000);
+  t.after(() => { Date.now = realDateNow; });
   Date.now = () => baseSec * 1000;
 
   const { config, baseUrl } = await startTestServer(t);
@@ -168,6 +169,24 @@ test("POST /register defaults confidential client secrets to never expire and ke
   assert.ok(confidential.client_id);
   assert.ok(confidential.client_secret && confidential.client_secret.length > 0);
   assert.equal(confidential.client_secret_expires_at, 0);
+
+  const basicConfidentialRes = await fetch(`${baseUrl}/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      client_name: "Basic Confidential MCP Host",
+      redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+      token_endpoint_auth_method: "client_secret_basic",
+    }),
+    signal: AbortSignal.timeout(5000),
+  });
+
+  assert.equal(basicConfidentialRes.status, 201);
+  // SAFETY: Response JSON matches RFC 7591 client registration payload.
+  const basicConfidential = await basicConfidentialRes.json() as RegisteredClientResponse;
+  assert.ok(basicConfidential.client_id);
+  assert.ok(basicConfidential.client_secret && basicConfidential.client_secret.length > 0);
+  assert.equal(basicConfidential.client_secret_expires_at, 0);
 
   const publicRes = await fetch(`${baseUrl}/register`, {
     method: "POST",
@@ -193,6 +212,10 @@ test("POST /register defaults confidential client secrets to never expire and ke
     const persistedConfidential = store.getClient(confidential.client_id);
     assert.equal(persistedConfidential?.client_secret, confidential.client_secret);
     assert.equal(persistedConfidential?.client_secret_expires_at, 0);
+
+    const persistedBasicConfidential = store.getClient(basicConfidential.client_id);
+    assert.equal(persistedBasicConfidential?.client_secret, basicConfidential.client_secret);
+    assert.equal(persistedBasicConfidential?.client_secret_expires_at, 0);
 
     const persistedPublic = store.getClient(publicClient.client_id);
     assert.equal(persistedPublic?.client_secret, undefined);
@@ -241,10 +264,49 @@ test("POST /register defaults confidential client secrets to never expire and ke
   });
 
   assert.equal(revokeRes.status, 200, await revokeRes.text());
+
+  const basicRevokeRes = await fetch(`${baseUrl}/revoke`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: basicConfidential.client_id,
+      client_secret: basicConfidential.client_secret,
+      token: "non-existent-token",
+    }),
+    signal: AbortSignal.timeout(5000),
+  });
+
+  assert.equal(basicRevokeRes.status, 200, await basicRevokeRes.text());
+});
+
+test("createServer rejects invalid programmatic oauth.clientSecretExpirySeconds values", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "devspace-http-oauth-invalid-expiry-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const config = loadConfig(writeTestDevspaceConfig(join(root, "config"), {
+    server: { publicBaseUrl: "https://agent.example.com" },
+    storage: { stateDir: join(root, "state") },
+    workspaces: { allowedRoots: [root] },
+    logging: { level: "silent" },
+  }));
+
+  for (const invalidExpiry of [-1, Number.NaN, 1.5, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(
+      () => createServer({
+        ...config,
+        oauth: {
+          ...config.oauth,
+          clientSecretExpirySeconds: invalidExpiry,
+        },
+      }),
+      RangeError,
+    );
+  }
 });
 
 test("POST /register applies positive clientSecretExpirySeconds and rejects expired secrets", async (t) => {
   const baseSec = Math.floor(realDateNow() / 1000);
+  t.after(() => { Date.now = realDateNow; });
   Date.now = () => baseSec * 1000;
 
   const { config, baseUrl } = await startTestServer(t, {
@@ -328,6 +390,7 @@ test("POST /register applies positive clientSecretExpirySeconds and rejects expi
 
 test("http_request logs sanitized OAuth failure details for 401/403 and OAuth errors without leaking secrets", async (t) => {
   const baseSec = Math.floor(realDateNow() / 1000);
+  t.after(() => { Date.now = realDateNow; });
   Date.now = () => baseSec * 1000;
 
   const capturedLines: string[] = [];
@@ -587,6 +650,23 @@ test("http_request logs sanitized OAuth failure details for 401/403 and OAuth er
 
   assert.equal(invalidGrantLog.oauthError, "invalid_grant");
   assert.equal(invalidGrantLog.oauthErrorDescription, "Invalid refresh token");
+
+  const uppercaseTokenLog = await latestHttpLog(
+    () => fetch(`${baseUrl}/TOKEN`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: publicClient.client_id,
+        refresh_token: badRefreshProbe,
+      }),
+      signal: AbortSignal.timeout(5000),
+    }),
+    400,
+  );
+
+  assert.equal(uppercaseTokenLog.oauthError, "invalid_grant");
+  assert.equal(uppercaseTokenLog.oauthErrorDescription, "Invalid refresh token");
 
   const authorizeHtml401Log = await latestHttpLog(
     () => fetch(`${baseUrl}/authorize`, {

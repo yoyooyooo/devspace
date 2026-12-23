@@ -1101,6 +1101,14 @@ export function createServer(
   config = loadConfig(),
   options: CreateServerOptions = {},
 ): RunningServer {
+  const clientSecretExpirySeconds = config.oauth.clientSecretExpirySeconds ?? 0;
+
+  if (!Number.isSafeInteger(clientSecretExpirySeconds) || clientSecretExpirySeconds < 0) {
+    throw new RangeError(
+      `oauth.clientSecretExpirySeconds must be a non-negative safe integer, received ${String(clientSecretExpirySeconds)}.`,
+    );
+  }
+
   const incomingArtifactAdapters = options.incomingArtifactAdapters
     ?? [createOpenAIIncomingArtifactAdapter()];
 
@@ -1296,7 +1304,7 @@ export function createServer(
       scopesSupported: config.oauth.scopes,
       resourceName: "DevSpace",
       clientRegistrationOptions: {
-        clientSecretExpirySeconds: config.oauth.clientSecretExpirySeconds ?? 0,
+        clientSecretExpirySeconds,
       },
     }),
   );
