@@ -7,8 +7,11 @@ import { registerAppResource, registerAppTool } from "@modelcontextprotocol/ext-
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
 import {
+  annotateDeferredToolDescription,
   compileMcpRegistrationSurface,
   createModernMcpServerAdapter,
+  GEMINI_DEFERRED_TURN_HINT,
+  withDeferredTurnExpansionHint,
 } from "./mcp-modern-server.js";
 
 test("modern registration adapter preserves tools and request metadata", async (t) => {
@@ -211,6 +214,55 @@ test("compiled registration surface reuses static tool and resource definitions"
   assert.equal(resource.status, 200, await resource.clone().text());
   assert.match(await resource.text(), /cached-resource/);
   assert.equal(registrationBuilds, 1);
+});
+
+test("withDeferredTurnExpansionHint injects per-turn expand_tools reminder inside the first sentence only once", async (t) => {
+  assert.equal(
+    annotateDeferredToolDescription(
+      "Run a shell command in a workspace with the user's local permissions. Returns the result when it exits.",
+    ),
+    `Run a shell command in a workspace with the user's local permissions ${GEMINI_DEFERRED_TURN_HINT}. Returns the result when it exits.`,
+  );
+
+  const handler = createMcpHandler(() => {
+    const adapter = createModernMcpServerAdapter({
+      name: "devspace-gemini-deferred-test",
+      version: "1.0.0",
+    });
+
+    registerAppTool(
+      withDeferredTurnExpansionHint(adapter.registrationTarget),
+      "exec_command",
+      {
+        description:
+          "Run a shell command in a workspace with the user's local permissions. Returns the result when it exits.",
+        inputSchema: { cmd: z.string() },
+        _meta: {},
+      },
+      async ({ cmd }) => ({
+        content: [{ type: "text", text: cmd }],
+      }),
+    );
+
+    return adapter.server;
+  }, { legacy: "reject" });
+
+  t.after(async () => handler.close());
+
+  const listed = await handler.fetch(modernRequest("tools/list", {}));
+  assert.equal(listed.status, 200);
+
+  // SAFETY: The surrounding checks or construction already match this type.
+  const listBody = await listed.json() as {
+    result?: { tools?: Array<{ name?: string; description?: string }> };
+  };
+
+  const execTool = listBody.result?.tools?.find((tool) => tool.name === "exec_command");
+
+  assert.equal(
+    execTool?.description?.split(".")[0],
+    `Run a shell command in a workspace with the user's local permissions ${GEMINI_DEFERRED_TURN_HINT}`,
+  );
 });
 
 function modernRequest(method: string, params: JsonObject): Request {

@@ -45,6 +45,7 @@ import {
   createModernMcpServerAdapter,
   modernMcpAdapterErrorLogFields,
   type McpRegistrationTarget,
+  withDeferredTurnExpansionHint,
 } from "./mcp-modern-server.js";
 import { ProcessSessionManager } from "./process-sessions.js";
 import { createReviewCheckpointManager } from "./review-checkpoints.js";
@@ -69,6 +70,7 @@ import {
 import {
   detectToolSurface,
   getToolSurface,
+  isGeminiDeferredToolsHost,
   type ToolSurfaceName,
 } from "./tool-surfaces/index.js";
 import {
@@ -1206,18 +1208,25 @@ export function createServer(
       ? await oauthProvider.clientsStore.getClient(authInfo.clientId)
       : undefined;
 
-    const { toolSurface, bind } = modernSurfaces[config.toolSurfaceOverride ?? detectToolSurface({
+    const hostHints = {
       clientName: client?.client_name,
       redirectUris: client?.redirect_uris.map(String),
       userAgent: requestInfo?.headers.get("user-agent") ?? undefined,
-    })];
+    };
+
+    const { toolSurface, bind } =
+      modernSurfaces[config.toolSurfaceOverride ?? detectToolSurface(hostHints)];
 
     const adapter = createModernMcpServerAdapter(
       mcpServerInfo(),
       { instructions: serverInstructions(config, toolSurface) },
     );
 
-    bind(adapter.registrationTarget);
+    const registrationTarget = isGeminiDeferredToolsHost(hostHints)
+      ? withDeferredTurnExpansionHint(adapter.registrationTarget)
+      : adapter.registrationTarget;
+
+    bind(registrationTarget);
 
     return adapter.server;
   }, {

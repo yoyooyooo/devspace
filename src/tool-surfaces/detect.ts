@@ -33,6 +33,15 @@ const HOST_SIGNATURES: readonly HostSignature[] = [
   },
 ];
 
+const GEMINI_CLIENT_NAME_RE = /\b(?:gemini|google)\b/i;
+const GEMINI_USER_AGENT_RE = /^(?:Google(?:\b|\/|-)|Gemini(?:\b|\/|-))/i;
+
+const GEMINI_REDIRECT_DOMAINS: readonly string[] = [
+  "gemini.google.com",
+  "googleusercontent.com",
+  "google.com",
+];
+
 /**
  * Pick the tool surface a host is trained on.
  *
@@ -53,6 +62,37 @@ export function detectToolSurface(hints: HostHints): ToolSurfaceName {
     ?? match((s) => userAgent !== undefined && s.userAgent.test(userAgent))
     ?? DEFAULT_TOOL_SURFACE
   );
+}
+
+/**
+ * Detect Google Gemini MCP hosts, which fold custom MCP tools into per-turn
+ * `<available_deferred_tools>` (showing only the first sentence of each tool
+ * description) and require calling `retriever:expand_tools` once per new turn.
+ */
+export function isGeminiDeferredToolsHost(hints: HostHints): boolean {
+  const { clientName, redirectUris = [], userAgent } = hints;
+
+  if (clientName !== undefined) {
+    if (HOST_SIGNATURES.some((s) => s.clientName.test(clientName))) return false;
+
+    if (GEMINI_CLIENT_NAME_RE.test(clientName)) return true;
+  }
+
+  if (redirectUris.length > 0) {
+    if (
+      HOST_SIGNATURES.some((s) =>
+        redirectUris.some((uri) => redirectDomainMatches(uri, s.redirectDomains)),
+      )
+    ) {
+      return false;
+    }
+
+    if (redirectUris.some((uri) => redirectDomainMatches(uri, GEMINI_REDIRECT_DOMAINS))) {
+      return true;
+    }
+  }
+
+  return userAgent !== undefined && GEMINI_USER_AGENT_RE.test(userAgent.trim());
 }
 
 function redirectDomainMatches(uri: string, domains: readonly string[]): boolean {

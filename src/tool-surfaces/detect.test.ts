@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { detectToolSurface } from "./detect.js";
+import { detectToolSurface, isGeminiDeferredToolsHost } from "./detect.js";
 
 test("a ChatGPT OAuth client selects the codex surface", () => {
   assert.equal(
@@ -62,4 +62,31 @@ test("the User-Agent decides when the client is unrecognised", () => {
 test("unknown hosts get the claude surface", () => {
   assert.equal(detectToolSurface({}), "claude");
   assert.equal(detectToolSurface({ clientName: "Acme", userAgent: "curl/8" }), "claude");
+});
+
+test("isGeminiDeferredToolsHost detects Google Gemini OAuth clients, redirects, and User-Agent without matching ChatGPT/Claude", () => {
+  assert.equal(isGeminiDeferredToolsHost({ userAgent: "Google" }), true);
+  assert.equal(
+    isGeminiDeferredToolsHost({
+      redirectUris: ["https://oauth-redirect.googleusercontent.com/r/gemini"],
+    }),
+    true,
+  );
+  assert.equal(isGeminiDeferredToolsHost({ clientName: "Google Gemini" }), true);
+  assert.equal(
+    isGeminiDeferredToolsHost({
+      clientName: "ChatGPT",
+      redirectUris: ["https://chatgpt.com/connector/oauth/abc"],
+      userAgent: "Google",
+    }),
+    false,
+  );
+  assert.equal(
+    isGeminiDeferredToolsHost({
+      clientName: "Claude",
+      redirectUris: ["https://claude.ai/api/mcp/auth_callback"],
+    }),
+    false,
+  );
+  assert.equal(isGeminiDeferredToolsHost({ userAgent: "curl/8.7.1" }), false);
 });

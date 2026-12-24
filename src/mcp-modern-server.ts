@@ -1,4 +1,4 @@
-import { optionalFields, jsonKind } from "./json-value.js";
+import { isJsonString, jsonKind, optionalFields } from "./json-value.js";
 import { unsafeNarrow } from "./unsafe-narrow.js";
 import type { JsonObject, WireInput } from "./json-value.js";
 import {
@@ -71,6 +71,52 @@ export function createModernMcpServerAdapter(
   return {
     server,
     registrationTarget,
+  };
+}
+
+export const GEMINI_DEFERRED_TURN_HINT =
+  "(deferred on each new turn; call retriever:expand_tools first)";
+
+/**
+ * Inserts the per-turn deferred expansion reminder before the first sentence-ending
+ * period so hosts that truncate `<available_deferred_tools>` summaries at the first
+ * sentence retain the reminder on every new user turn.
+ */
+export function annotateDeferredToolDescription(description: string): string {
+  const trimmed = description.trim();
+
+  if (!trimmed || trimmed.includes("retriever:expand_tools")) return description;
+
+  const match = /\.(?=\s|$)/.exec(trimmed);
+
+  if (!match || match.index === undefined) {
+    return `${trimmed} ${GEMINI_DEFERRED_TURN_HINT}`;
+  }
+
+  return `${trimmed.slice(0, match.index)} ${GEMINI_DEFERRED_TURN_HINT}${trimmed.slice(match.index)}`;
+}
+
+export function withDeferredTurnExpansionHint(
+  target: McpRegistrationTarget,
+): McpRegistrationTarget {
+  const registerTool = unsafeNarrow<(...args: WireInput[]) => WireInput>(target.registerTool);
+
+  return {
+    registerTool: unsafeNarrow<McpRegistrationTarget["registerTool"]>((
+      name: string,
+      definition: JsonObject,
+      ...rest: WireInput[]
+    ) => {
+      const desc = definition.description;
+
+      const patchedDefinition: JsonObject =
+        isJsonString(desc) && desc.trim().length > 0
+          ? { ...definition, description: annotateDeferredToolDescription(desc) }
+          : definition;
+
+      return registerTool(name, patchedDefinition, ...rest);
+    }),
+    registerResource: target.registerResource,
   };
 }
 

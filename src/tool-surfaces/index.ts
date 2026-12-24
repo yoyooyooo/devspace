@@ -4,7 +4,12 @@ import { type ToolSurface, type ToolSurfaceName } from "./types.js";
 
 export type { ToolSurfaceName } from "./types.js";
 
-export { DEFAULT_TOOL_SURFACE, detectToolSurface, type HostHints } from "./detect.js";
+export {
+  DEFAULT_TOOL_SURFACE,
+  detectToolSurface,
+  isGeminiDeferredToolsHost,
+  type HostHints,
+} from "./detect.js";
 
 const TOOL_SURFACES: Record<ToolSurfaceName, ToolSurface> = {
   claude: {
