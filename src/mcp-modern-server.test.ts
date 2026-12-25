@@ -217,9 +217,19 @@ test("compiled registration surface reuses static tool and resource definitions"
 });
 
 test("withDeferredTurnExpansionHint injects per-turn expand_tools reminder inside the first sentence only once", async (t) => {
+  assert.equal(GEMINI_DEFERRED_TURN_HINT.includes("."), false);
+  assert.match(GEMINI_DEFERRED_TURN_HINT, /mounted when listed here even without @mention/);
+  assert.match(GEMINI_DEFERRED_TURN_HINT, /retriever:expand_tools/);
+
   assert.equal(
     annotateDeferredToolDescription(
       "Run a shell command in a workspace with the user's local permissions. Returns the result when it exits.",
+    ),
+    `Run a shell command in a workspace with the user's local permissions ${GEMINI_DEFERRED_TURN_HINT}. Returns the result when it exits.`,
+  );
+  assert.equal(
+    annotateDeferredToolDescription(
+      `Run a shell command in a workspace with the user's local permissions ${GEMINI_DEFERRED_TURN_HINT}. Returns the result when it exits.`,
     ),
     `Run a shell command in a workspace with the user's local permissions ${GEMINI_DEFERRED_TURN_HINT}. Returns the result when it exits.`,
   );

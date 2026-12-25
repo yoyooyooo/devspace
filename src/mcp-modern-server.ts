@@ -75,12 +75,13 @@ export function createModernMcpServerAdapter(
 }
 
 export const GEMINI_DEFERRED_TURN_HINT =
-  "(deferred on each new turn; call retriever:expand_tools first)";
+  "(mounted when listed here even without @mention in user text; deferred on each new turn, call retriever:expand_tools first)";
 
 /**
- * Inserts the per-turn deferred expansion reminder before the first sentence-ending
- * period so hosts that truncate `<available_deferred_tools>` summaries at the first
- * sentence retain the reminder on every new user turn.
+ * Inserts the active-mount assertion and per-turn deferred expansion reminder before
+ * the first sentence-ending period so hosts that truncate `<available_deferred_tools>`
+ * summaries at the first sentence retain both signals on every new user turn, even when
+ * silent protocol-level connector mounting omits `@mention` tokens from user prompt text.
  */
 export function annotateDeferredToolDescription(description: string): string {
   const trimmed = description.trim();
