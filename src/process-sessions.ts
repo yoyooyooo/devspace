@@ -1,7 +1,7 @@
 import { optionalFields } from "./json-value.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
-import { dehydrateProcessOutput } from "./process-dehydrate.js";
+import { cleanTerminalStream, dehydrateProcessOutput, hasStructuredPrefix } from "./process-dehydrate.js";
 import {
   inspectActiveLeafProcesses,
   primeProcessCpuSamples,
@@ -105,6 +105,7 @@ interface ProcessSession {
   rows: number;
   buffer: HeadTailBuffer;
   drainedChunksCount: number;
+  structuredStreamActive: boolean;
   cpuSamples: Map<number, CpuSample>;
   running: boolean;
   interruptCount: number;
@@ -472,7 +473,6 @@ export class ProcessSessionManager {
         if (
           this.silentTimeoutDiagnostics
           && yieldTimeMs >= MIN_DIAGNOSTIC_WAIT_MS
-          && session.cpuSamples.size === 0
           && session.process?.pid
         ) {
           primeProcessCpuSamples(session.process.pid, session.cpuSamples, waitStartedAt);
@@ -584,6 +584,7 @@ export class ProcessSessionManager {
       rows: terminalSize(input.rows, DEFAULT_ROWS),
       buffer: new HeadTailBuffer(this.maxBufferCharacters),
       drainedChunksCount: 0,
+      structuredStreamActive: false,
       cpuSamples: new Map(),
       running: true,
       interruptCount: 0,
@@ -778,8 +779,18 @@ export class ProcessSessionManager {
     const limit = boundedInteger(options.maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS, 100_000);
     const maxCharacters = Math.max(256, limit * 4);
     const { retained, omittedByBuffer } = session.buffer.drainRaw();
+    const previousDrainedChunks = session.drainedChunksCount;
 
     if (retained.length > 0) {
+      if (
+        previousDrainedChunks === 0
+        && !options.rawOutput
+        && this.outputDehydration
+        && hasStructuredPrefix(cleanTerminalStream(retained.slice(0, 2048)))
+      ) {
+        session.structuredStreamActive = true;
+      }
+
       session.drainedChunksCount += 1;
     }
 
@@ -790,6 +801,8 @@ export class ProcessSessionManager {
       signal: session.signal,
       rawOutput: options.rawOutput,
       enabled: this.outputDehydration,
+      isPartialDrain: previousDrainedChunks > 0,
+      structuredStreamActive: session.structuredStreamActive,
     });
 
     const truncated = truncateOutput(dehydrated.output, maxCharacters);
