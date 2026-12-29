@@ -54,6 +54,7 @@ interface EphemeralTicket {
   allowedRoot: string;
   mimeType: string;
   fileName: string;
+  sizeBytes: number;
   expiresAt: number;
   remainingReads: number;
   dev?: number;
@@ -66,6 +67,10 @@ export function isRemotePublicBaseUrl(publicBaseUrl: string): boolean {
   if (!parsed) return false;
 
   if (parsed.protocol !== "https:") {
+    return false;
+  }
+
+  if (parsed.username || parsed.password) {
     return false;
   }
 
@@ -196,6 +201,7 @@ export class EphemeralFileRegistry {
       allowedRoot: target.allowedRoot,
       mimeType: target.mimeType,
       fileName,
+      sizeBytes: target.sizeBytes,
       expiresAt: timestamp + this.ttlMs,
       remainingReads: this.maxReads,
       dev: target.dev,
@@ -311,7 +317,13 @@ export function createEphemeralFileRouter(registry: EphemeralFileRegistry): Rout
         (ticket.ino !== undefined && ticket.ino > 0 && stats.ino > 0 && stats.ino !== ticket.ino) ||
         (ticket.dev !== undefined && ticket.dev > 0 && stats.dev > 0 && stats.dev !== ticket.dev);
 
-      if (inodeChanged || !stats.isFile() || stats.size <= 0 || stats.size > registry.maxFileBytes) {
+      if (
+        inodeChanged ||
+        !stats.isFile() ||
+        stats.size !== ticket.sizeBytes ||
+        stats.size <= 0 ||
+        stats.size > registry.maxFileBytes
+      ) {
         await handle.close().catch(() => undefined);
         handle = undefined;
         registry.delete(token);

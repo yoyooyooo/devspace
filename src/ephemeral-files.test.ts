@@ -47,6 +47,7 @@ const MINIMAL_MP4 = Buffer.concat([
 
 test("isRemotePublicBaseUrl requires HTTPS and rejects loopback or cleartext origins", () => {
   assert.equal(isRemotePublicBaseUrl("https://devspace.timewise.fun"), true);
+  assert.equal(isRemotePublicBaseUrl("https://user:pass@devspace.timewise.fun"), false);
   assert.equal(isRemotePublicBaseUrl("http://devspace-mini.example.com:7676"), false);
   assert.equal(isRemotePublicBaseUrl("http://127.0.0.1:7676"), false);
   assert.equal(isRemotePublicBaseUrl("http://127.0.1.5:7676"), false);
