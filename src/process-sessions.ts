@@ -1,11 +1,19 @@
 import { optionalFields } from "./json-value.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
+import { dehydrateProcessOutput } from "./process-dehydrate.js";
+import {
+  inspectActiveLeafProcesses,
+  primeProcessCpuSamples,
+  type ActiveLeafProcess,
+  type CpuSample,
+} from "./process-inspector.js";
 import { resolveShellCommand, terminateProcessTree } from "./process-platform.js";
 
 const DEFAULT_EXEC_YIELD_MS = 10_000;
 const DEFAULT_INTERACTIVE_YIELD_MS = 250;
 const DEFAULT_POLL_YIELD_MS = 5_000;
+const MIN_DIAGNOSTIC_WAIT_MS = 1_000;
 export const MAX_PROCESS_YIELD_MS = 12_000;
 export const MAX_CONFIGURABLE_PROCESS_YIELD_MS = 60_000;
 const DEFAULT_MAX_OUTPUT_TOKENS = 10_000;
@@ -40,6 +48,7 @@ export interface StartCommandInput {
   rows?: number;
   yieldTimeMs?: number;
   maxOutputTokens?: number;
+  rawOutput?: boolean;
 }
 
 export interface WriteStdinInput {
@@ -50,6 +59,7 @@ export interface WriteStdinInput {
   rows?: number;
   yieldTimeMs?: number;
   maxOutputTokens?: number;
+  rawOutput?: boolean;
   signal?: AbortSignal;
 }
 
@@ -57,13 +67,26 @@ export interface ProcessSnapshot {
   sessionId?: number;
   output: string;
   outputTruncated: boolean;
+  outputDehydrated?: boolean;
+  dehydratedLines?: number;
+  activeProcesses?: ActiveLeafProcess[];
+  waitedMs?: number;
   running: boolean;
   exitCode?: number;
   signal?: string;
   wallTimeMs: number;
 }
 
+interface ConsumeOptions {
+  maxOutputTokens?: number;
+  rawOutput?: boolean;
+  requestedYieldMs?: number;
+  waitedMs?: number;
+}
+
 interface ManagedProcess {
+  pid?: number;
+  detached: boolean;
   write(data: string): void;
   closeInput?(): void;
   forceFinish?(): void;
@@ -81,6 +104,8 @@ interface ProcessSession {
   columns: number;
   rows: number;
   buffer: HeadTailBuffer;
+  drainedChunksCount: number;
+  cpuSamples: Map<number, CpuSample>;
   running: boolean;
   interruptCount: number;
   exitCode?: number;
@@ -99,6 +124,8 @@ export interface ProcessSessionManagerOptions {
   idleSessionTtlMs?: number;
   terminateGraceMs?: number;
   maxYieldTimeMs?: number;
+  outputDehydration?: boolean;
+  silentTimeoutDiagnostics?: boolean;
 }
 
 function boundedInteger(value: number | undefined, fallback: number, maximum: number): number {
@@ -221,26 +248,36 @@ export class HeadTailBuffer {
     return this.totalCharacters > 0;
   }
 
-  drain(maxCharacters: number): TruncatedOutput {
-    if (!Number.isInteger(maxCharacters) || maxCharacters < 1) {
-      throw new Error("Output limit must be a positive integer.");
-    }
-
+  drainRaw(): RawDrainedOutput {
     const omittedByBuffer = Math.max(
       0,
       this.totalCharacters - codePointLength(this.head) - codePointLength(this.tail),
     );
 
     const retained = formatHeadTail(this.head, this.tail, omittedByBuffer);
-    const output = truncateOutput(retained, maxCharacters);
-    const truncated = omittedByBuffer > 0 || output.truncated;
-
     this.head = "";
     this.tail = "";
     this.totalCharacters = 0;
 
+    return { retained, omittedByBuffer };
+  }
+
+  drain(maxCharacters: number): TruncatedOutput {
+    if (!Number.isInteger(maxCharacters) || maxCharacters < 1) {
+      throw new Error("Output limit must be a positive integer.");
+    }
+
+    const { retained, omittedByBuffer } = this.drainRaw();
+    const output = truncateOutput(retained, maxCharacters);
+    const truncated = omittedByBuffer > 0 || output.truncated;
+
     return { output: output.output, truncated };
   }
+}
+
+interface RawDrainedOutput {
+  retained: string;
+  omittedByBuffer: number;
 }
 
 interface TruncatedOutput {
@@ -319,6 +356,8 @@ export class ProcessSessionManager {
   private readonly idleSessionTtlMs: number;
   private readonly terminateGraceMs: number;
   private readonly maxYieldTimeMs: number;
+  private readonly outputDehydration: boolean;
+  private readonly silentTimeoutDiagnostics: boolean;
   private nextSessionId = 1;
 
   constructor(options: ProcessSessionManagerOptions = {}) {
@@ -329,6 +368,8 @@ export class ProcessSessionManager {
     this.maxYieldTimeMs = options.maxYieldTimeMs === undefined
       ? MAX_PROCESS_YIELD_MS
       : Math.min(Math.max(1_000, Math.floor(options.maxYieldTimeMs)), MAX_CONFIGURABLE_PROCESS_YIELD_MS);
+    this.outputDehydration = options.outputDehydration ?? true;
+    this.silentTimeoutDiagnostics = options.silentTimeoutDiagnostics ?? true;
   }
 
   /** Runs fn so that every command it starts is adopted by owner. */
@@ -355,9 +396,21 @@ export class ProcessSessionManager {
     owner?.adopt(session);
 
     const yieldTimeMs = boundedInteger(input.yieldTimeMs, DEFAULT_EXEC_YIELD_MS, this.maxYieldTimeMs);
-    await this.waitForExit(session, yieldTimeMs);
+    const waitStartedAt = Date.now();
 
-    const snapshot = this.consume(session, input.maxOutputTokens);
+    if (this.silentTimeoutDiagnostics && yieldTimeMs >= MIN_DIAGNOSTIC_WAIT_MS && session.process?.pid) {
+      primeProcessCpuSamples(session.process.pid, session.cpuSamples, waitStartedAt);
+    }
+
+    await this.waitForExit(session, yieldTimeMs);
+    const waitedMs = Math.max(0, Date.now() - waitStartedAt);
+
+    const snapshot = this.consume(session, {
+      maxOutputTokens: input.maxOutputTokens,
+      rawOutput: input.rawOutput,
+      requestedYieldMs: yieldTimeMs,
+      waitedMs,
+    });
 
     if (!session.running) this.removeSession(session.id);
     else if (!session.killTimer) this.scheduleIdleTimer(session);
@@ -408,15 +461,37 @@ export class ProcessSessionManager {
         session.process?.write(writableChars);
       }
 
+      let requestedYieldMs = 0;
+      let waitedMs = 0;
+
       if ((interactionRequested || !session.buffer.hasOutput()) && session.running) {
         const fallback = interactionRequested ? DEFAULT_INTERACTIVE_YIELD_MS : DEFAULT_POLL_YIELD_MS;
         const yieldTimeMs = boundedInteger(input.yieldTimeMs, fallback, this.maxYieldTimeMs);
+        const waitStartedAt = Date.now();
+
+        if (
+          this.silentTimeoutDiagnostics
+          && yieldTimeMs >= MIN_DIAGNOSTIC_WAIT_MS
+          && session.cpuSamples.size === 0
+          && session.process?.pid
+        ) {
+          primeProcessCpuSamples(session.process.pid, session.cpuSamples, waitStartedAt);
+        }
+
+        requestedYieldMs = yieldTimeMs;
         await this.waitForExit(session, yieldTimeMs, input.signal);
+        waitedMs = Math.max(0, Date.now() - waitStartedAt);
       }
 
       // A cancelled request must not drain output or discard the completed session.
       input.signal?.throwIfAborted();
-      const snapshot = this.consume(session, input.maxOutputTokens);
+
+      const snapshot = this.consume(session, {
+        maxOutputTokens: input.maxOutputTokens,
+        rawOutput: input.rawOutput,
+        requestedYieldMs,
+        waitedMs,
+      });
 
       if (!session.running) this.removeSession(session.id);
 
@@ -508,6 +583,8 @@ export class ProcessSessionManager {
       columns: terminalSize(input.columns, DEFAULT_COLUMNS),
       rows: terminalSize(input.rows, DEFAULT_ROWS),
       buffer: new HeadTailBuffer(this.maxBufferCharacters),
+      drainedChunksCount: 0,
+      cpuSamples: new Map(),
       running: true,
       interruptCount: 0,
       exitPromise,
@@ -536,6 +613,8 @@ export class ProcessSessionManager {
     child.stdin.on("error", () => undefined);
 
     session.process = {
+      pid: child.pid,
+      detached,
       write: (data) => {
         if (!child.stdin.destroyed && child.stdin.writable) child.stdin.write(data);
       },
@@ -582,6 +661,8 @@ export class ProcessSessionManager {
     });
 
     session.process = {
+      pid: pty.pid,
+      detached,
       write: (data) => pty.write(data),
       forceFinish: () => this.finish(session, undefined, "SIGKILL"),
       kill: (signal = "SIGTERM") => terminateProcessTree(
@@ -693,19 +774,63 @@ export class ProcessSessionManager {
     session.buffer.append(output);
   }
 
-  private consume(session: ProcessSession, maxOutputTokens?: number): ProcessSnapshot {
-    const limit = boundedInteger(maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS, 100_000);
+  private consume(session: ProcessSession, options: ConsumeOptions = {}): ProcessSnapshot {
+    const limit = boundedInteger(options.maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS, 100_000);
     const maxCharacters = Math.max(256, limit * 4);
-    const buffered = session.buffer.drain(maxCharacters);
+    const { retained, omittedByBuffer } = session.buffer.drainRaw();
 
-    return {
-      sessionId: session.running ? session.id : undefined,
-      output: buffered.output,
-      outputTruncated: buffered.truncated,
+    if (retained.length > 0) {
+      session.drainedChunksCount += 1;
+    }
+
+    const dehydrated = dehydrateProcessOutput({
+      raw: retained,
       running: session.running,
       exitCode: session.exitCode,
       signal: session.signal,
-      wallTimeMs: Date.now() - session.startedAt,
+      rawOutput: options.rawOutput,
+      enabled: this.outputDehydration,
+    });
+
+    const truncated = truncateOutput(dehydrated.output, maxCharacters);
+    const outputTruncated = omittedByBuffer > 0 || truncated.truncated;
+    const nowMs = Date.now();
+    const requestedYieldMs = options.requestedYieldMs ?? 0;
+
+    const shouldInspectSilentTimeout =
+      this.silentTimeoutDiagnostics
+      && session.running
+      && requestedYieldMs >= MIN_DIAGNOSTIC_WAIT_MS
+      && dehydrated.cleanedOutput.trim().length === 0
+      && session.process?.pid !== undefined
+      && session.process.pid > 0;
+
+    const activeProcesses = shouldInspectSilentTimeout && session.process?.pid
+      ? inspectActiveLeafProcesses({
+          rootPid: session.process.pid,
+          cpuSamples: session.cpuSamples,
+          nowMs,
+          sessionStartedAtMs: session.startedAt,
+        })
+      : undefined;
+
+    const effectiveWaitMs = Math.max(options.waitedMs ?? 0, requestedYieldMs);
+
+    return {
+      sessionId: session.running ? session.id : undefined,
+      output: truncated.output,
+      outputTruncated,
+      ...optionalFields(dehydrated.dehydrated ? { outputDehydrated: true } : undefined),
+      ...optionalFields(dehydrated.omittedLines > 0 ? { dehydratedLines: dehydrated.omittedLines } : undefined),
+      ...optionalFields(
+        activeProcesses && activeProcesses.length > 0
+          ? { activeProcesses, waitedMs: effectiveWaitMs }
+          : undefined,
+      ),
+      running: session.running,
+      exitCode: session.exitCode,
+      signal: session.signal,
+      wallTimeMs: nowMs - session.startedAt,
     };
   }
 

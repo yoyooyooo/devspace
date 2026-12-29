@@ -34,6 +34,8 @@ export interface ServerConfig extends AgentConfig {
   toolAnnotations?: ToolAnnotationsConfig;
   splitPollTool?: boolean;
   maxProcessYieldMs?: number;
+  outputDehydration?: boolean;
+  silentTimeoutDiagnostics?: boolean;
   experimentalCodeMode: boolean;
   uiEnabled: boolean;
   activity: { enabled: boolean; maxTurns: number };
@@ -113,6 +115,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     toolAnnotations: stored.tools.annotations,
     splitPollTool: stored.tools.splitPollTool,
     maxProcessYieldMs: stored.tools.maxYieldTimeMs,
+    outputDehydration: stored.tools.outputDehydration,
+    silentTimeoutDiagnostics: stored.tools.silentTimeoutDiagnostics,
     experimentalCodeMode: env.DEVSPACE_EXPERIMENTAL_CODE_MODE === "1",
     uiEnabled: stored.ui.enabled,
     activity: stored.activity,

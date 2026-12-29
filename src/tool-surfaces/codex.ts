@@ -1,6 +1,7 @@
 import { optionalFields } from "../json-value.js";
 import * as z from "zod/v4";
 import { applyPatch } from "../apply-patch.js";
+import type { ActiveLeafProcess } from "../process-inspector.js";
 import {
   MAX_PROCESS_YIELD_MS,
   type ProcessSnapshot,
@@ -40,9 +41,40 @@ const CODEX_REGISTRATIONS: readonly CodexRegistration[] = [
   registerCodexProcessTools,
 ];
 
+const activeLeafProcessSchema = z.object({
+  pid: z.number().int().positive(),
+  ppid: z.number().int().nonnegative(),
+  state: z.string().optional(),
+  cpu_percent: z.number().nonnegative().optional(),
+  rss_mb: z.number().nonnegative().optional(),
+  elapsed_ms: z.number().nonnegative().optional(),
+  command: z.string(),
+});
+
+function formatActiveLeafProcess(leaf: ActiveLeafProcess): string {
+  const parts = [`pid=${leaf.pid}`];
+
+  if (leaf.state) parts.push(`state=${leaf.state}`);
+
+  if (leaf.cpuPercent !== undefined) parts.push(`cpu=${leaf.cpuPercent.toFixed(1)}%`);
+
+  if (leaf.rssMb !== undefined) parts.push(`rss=${leaf.rssMb.toFixed(1)}MB`);
+
+  if (leaf.elapsedMs !== undefined) parts.push(`elapsed=${(leaf.elapsedMs / 1_000).toFixed(1)}s`);
+
+  parts.push(`cmd=${JSON.stringify(leaf.command)}`);
+
+  return parts.join(" ");
+}
+
 function processResult(snapshot: ProcessSnapshot): string {
+  const activeSummary =
+    snapshot.running && snapshot.activeProcesses && snapshot.activeProcesses.length > 0
+      ? ` (no output during ${snapshot.waitedMs ?? 0}ms wait; active leaf: ${snapshot.activeProcesses.map(formatActiveLeafProcess).join("; ")})`
+      : "";
+
   const status = snapshot.running
-    ? `Process running with session ID ${snapshot.sessionId}.`
+    ? `Process running with session ID ${snapshot.sessionId}${activeSummary}.`
     : snapshot.signal
       ? `Process exited after signal ${snapshot.signal}.`
       : `Process exited with code ${snapshot.exitCode ?? "unknown"}.`;
@@ -60,6 +92,9 @@ function processOutputSchema(): Parameters<typeof z.object>[0] {
     signal: z.string().optional(),
     wall_time_ms: z.number().nonnegative(),
     output_truncated: z.boolean(),
+    output_dehydrated: z.boolean().optional(),
+    dehydrated_lines: z.number().int().nonnegative().optional(),
+    active_processes: z.array(activeLeafProcessSchema).optional(),
   });
 }
 
@@ -77,6 +112,35 @@ function processToolResponse(snapshot: ProcessSnapshot) {
       signal: snapshot.signal,
       wall_time_ms: snapshot.wallTimeMs,
       output_truncated: snapshot.outputTruncated,
+      ...optionalFields(
+        snapshot.outputDehydrated !== undefined
+          ? { output_dehydrated: snapshot.outputDehydrated }
+          : undefined,
+      ),
+      ...optionalFields(
+        snapshot.dehydratedLines !== undefined
+          ? { dehydrated_lines: snapshot.dehydratedLines }
+          : undefined,
+      ),
+      ...optionalFields(
+        snapshot.activeProcesses && snapshot.activeProcesses.length > 0
+          ? {
+              active_processes: snapshot.activeProcesses.map((leaf) => ({
+                pid: leaf.pid,
+                ppid: leaf.ppid,
+                ...optionalFields(leaf.state !== undefined ? { state: leaf.state } : undefined),
+                ...optionalFields(
+                  leaf.cpuPercent !== undefined ? { cpu_percent: leaf.cpuPercent } : undefined,
+                ),
+                ...optionalFields(leaf.rssMb !== undefined ? { rss_mb: leaf.rssMb } : undefined),
+                ...optionalFields(
+                  leaf.elapsedMs !== undefined ? { elapsed_ms: leaf.elapsedMs } : undefined,
+                ),
+                command: leaf.command,
+              })),
+            }
+          : undefined,
+      ),
     },
   };
 }
@@ -208,6 +272,12 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
           .max(100_000)
           .optional()
           .describe("Approximate output token budget. Defaults to 10000."),
+        raw_output: z
+          .boolean()
+          .optional()
+          .describe(
+            "Disable terminal stream cleanup and exit-code boilerplate dehydration for this call. Defaults to false.",
+          ),
       },
       outputSchema: processOutputSchema(),
       annotations: resolveToolAnnotations(config, "exec_command", SHELL_TOOL_ANNOTATIONS),
@@ -221,12 +291,14 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
       working_directory,
       yield_time_ms,
       max_output_tokens,
+      raw_output,
     }) => {
       const startedAt = performance.now();
       const workspaceId = workspace_id;
       const workingDirectory = working_directory;
       const yieldTimeMs = yield_time_ms;
       const maxOutputTokens = max_output_tokens;
+      const rawOutput = raw_output;
 
       const snapshot = await runLoggedToolOperation(
         config,
@@ -256,6 +328,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
             rows,
             yieldTimeMs,
             maxOutputTokens,
+            rawOutput,
           });
         },
         processLogFields,
@@ -314,6 +387,12 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
           .max(100_000)
           .optional()
           .describe("Approximate output token budget. Defaults to 10000."),
+        raw_output: z
+          .boolean()
+          .optional()
+          .describe(
+            "Disable terminal stream cleanup and exit-code boilerplate dehydration for this call. Defaults to false.",
+          ),
       },
       outputSchema: processOutputSchema(),
       annotations: resolveToolAnnotations(config, "write_stdin", SHELL_TOOL_ANNOTATIONS),
@@ -326,12 +405,14 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
       rows,
       yield_time_ms,
       max_output_tokens,
+      raw_output,
     }, { signal }) => {
       const startedAt = performance.now();
       const workspaceId = workspace_id;
       const sessionId = session_id;
       const yieldTimeMs = yield_time_ms;
       const maxOutputTokens = max_output_tokens;
+      const rawOutput = raw_output;
 
       const snapshot = await runLoggedToolOperation(
         config,
@@ -349,6 +430,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
             rows,
             yieldTimeMs,
             maxOutputTokens,
+            rawOutput,
           });
         },
         processLogFields,
@@ -388,11 +470,17 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
             .max(100_000)
             .optional()
             .describe("Approximate output token budget. Defaults to 10000."),
+          raw_output: z
+            .boolean()
+            .optional()
+            .describe(
+              "Disable terminal stream cleanup and exit-code boilerplate dehydration for this call. Defaults to false.",
+            ),
         },
         outputSchema: processOutputSchema(),
         annotations: resolveToolAnnotations(config, "poll_process", POLL_TOOL_ANNOTATIONS),
       },
-      async ({ workspace_id, session_id, yield_time_ms, max_output_tokens }, { signal }) => {
+      async ({ workspace_id, session_id, yield_time_ms, max_output_tokens, raw_output }, { signal }) => {
         const startedAt = performance.now();
         const workspaceId = workspace_id;
         const sessionId = session_id;
@@ -410,6 +498,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
               sessionId,
               yieldTimeMs: yield_time_ms,
               maxOutputTokens: max_output_tokens,
+              rawOutput: raw_output,
             });
           },
           processLogFields,
