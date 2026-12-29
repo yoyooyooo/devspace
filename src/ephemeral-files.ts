@@ -344,6 +344,13 @@ export function createEphemeralFileRouter(registry: EphemeralFileRegistry): Rout
         return;
       }
 
+      if (res.destroyed || res.writableEnded) {
+        await handle.close().catch(() => undefined);
+        handle = undefined;
+
+        return;
+      }
+
       const consumed = registry.consumeRead(token);
 
       if (!consumed) {
@@ -356,7 +363,12 @@ export function createEphemeralFileRouter(registry: EphemeralFileRegistry): Rout
 
       const activeHandle = handle;
       handle = undefined;
-      const stream = activeHandle.createReadStream({ autoClose: true });
+
+      const stream = activeHandle.createReadStream({
+        start: 0,
+        end: stats.size - 1,
+        autoClose: true,
+      });
 
       res.on("close", () => {
         if (!stream.destroyed) {
