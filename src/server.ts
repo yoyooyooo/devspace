@@ -29,6 +29,14 @@ import {
 } from "./artifact-tools.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import {
+  createEphemeralFileRouter,
+  EPHEMERAL_FILES_PATH,
+  EphemeralFileRegistry,
+  formatByteSize,
+  formatEphemeralFetchNotice,
+  inspectBinaryMediaFile,
+} from "./ephemeral-files.js";
+import {
   createOpenAIIncomingArtifactAdapter,
   type IncomingArtifactAdapter,
 } from "./incoming-artifacts.js";
@@ -447,6 +455,11 @@ export function createMcpServer(
 
   const codeModeRegistry = config.experimentalCodeMode ? new CodeModeRegistry() : undefined;
   const codeModeExecutions = codeModeRegistry ? new CodeModeExecutions(codeModeRegistry, processSessions) : undefined;
+
+  const ephemeralFiles = new EphemeralFileRegistry({
+    publicBaseUrl: config.publicBaseUrl,
+  });
+
   registerMcpSurface(
     server,
     config,
@@ -460,22 +473,23 @@ export function createMcpServer(
     codeModeRegistry,
     codeModeExecutions,
     workspaceActivityJournal,
+    ephemeralFiles,
   );
 
-  if (codeModeExecutions) {
-    // Scripts and the commands they start must not outlive the MCP server that ran them.
-    const close = server.close.bind(server);
-    server.close = async () => {
-      await codeModeExecutions.shutdown();
-      await close();
-    };
+  // Ephemeral file tickets and running scripts must not outlive the MCP server.
+  const close = server.close.bind(server);
+  server.close = async () => {
+    ephemeralFiles.clear();
+    await codeModeExecutions?.shutdown();
+    await close();
+  };
 
-    const onclose = server.server.onclose;
-    server.server.onclose = () => {
-      onclose?.();
-      void codeModeExecutions.shutdown();
-    };
-  }
+  const onclose = server.server.onclose;
+  server.server.onclose = () => {
+    onclose?.();
+    ephemeralFiles.clear();
+    void codeModeExecutions?.shutdown();
+  };
 
   return server;
 }
@@ -493,6 +507,8 @@ function registerMcpSurface(
   codeModeRegistry?: CodeModeRegistry,
   codeModeExecutions?: CodeModeExecutions,
   workspaceActivityJournal?: WorkspaceActivityJournal,
+  ephemeralFiles?: EphemeralFileRegistry,
+  isGeminiCaller?: (extra: WireInput) => Promise<boolean>,
 ): void {
   const registrationTarget = trackToolActivity || workspaceActivityJournal
     ? withObservedToolHandlers(server, { trackToolActivity, workspaceActivityJournal })
@@ -845,11 +861,51 @@ function registerMcpSurface(
       outputSchema: resultOutputSchema(),
       annotations: resolveToolAnnotations(config, toolNames.read, READ_ONLY_TOOL_ANNOTATIONS),
     },
-    async ({ workspace_id, ...input }) => {
+    async ({ workspace_id, ...input }, extra) => {
       const startedAt = performance.now();
       const workspaceId = workspace_id;
       const workspace = await workspaces.getWorkspace(workspaceId);
       const readPath = await workspaces.resolveReadPath(workspace, input.path);
+
+      const allowedRoot = readPath.skillRead
+        ? readPath.skillRead.skill.baseDir
+        : workspace.canonicalRoot;
+
+      const media = await inspectBinaryMediaFile(readPath.absolutePath);
+
+      if (media?.kind === "binary-media") {
+        const minted = ephemeralFiles?.mint({
+          absolutePath: readPath.absolutePath,
+          allowedRoot,
+          mimeType: media.mimeType,
+          sizeBytes: media.sizeBytes,
+        });
+
+        const summaryLines = [
+          `Read binary media file [${media.mimeType}] (${formatByteSize(media.sizeBytes)})`,
+        ];
+
+        if (minted) {
+          summaryLines.push(formatEphemeralFetchNotice(minted));
+        }
+
+        const summary = summaryLines.join("\n");
+
+        logToolCall(config, {
+          tool: toolNames.read,
+          workspaceId,
+          path: input.path,
+          success: true,
+          durationMs: Math.round(performance.now() - startedAt),
+        });
+
+        return {
+          content: [textBlock(summary)],
+          structuredContent: {
+            result: summary,
+          },
+        };
+      }
 
       const response = await readFileTool(
         { ...input, path: readPath.absolutePath },
@@ -873,6 +929,37 @@ function registerMcpSurface(
         success: true,
         durationMs: Math.round(performance.now() - startedAt),
       });
+
+      const hasImageContent = response.content.some((item) => item.type === "image");
+
+      const mintedImage = hasImageContent && media && ephemeralFiles
+        ? ephemeralFiles.mint({
+            absolutePath: readPath.absolutePath,
+            allowedRoot,
+            mimeType: media.mimeType,
+            sizeBytes: media.sizeBytes,
+          })
+        : undefined;
+
+      if (mintedImage && media) {
+        const baseText = contentText(response.content);
+        const enrichedText = `${baseText} (${formatByteSize(media.sizeBytes)})\n${formatEphemeralFetchNotice(mintedImage)}`;
+        const includeInContent = isGeminiCaller ? await isGeminiCaller(extra) : false;
+
+        const content: ToolContent[] = includeInContent
+          ? response.content.map((item) =>
+              item.type === "text" ? textBlock(enrichedText) : item,
+            )
+          : response.content;
+
+        return {
+          ...response,
+          content,
+          structuredContent: {
+            result: enrichedText,
+          },
+        };
+      }
 
       return {
         ...response,
@@ -1159,10 +1246,56 @@ export function createServer(
     getLocalAgentProviderAvailabilitySnapshot(process.env, config.subagents),
   );
 
+  const ephemeralFiles = new EphemeralFileRegistry({
+    publicBaseUrl: config.publicBaseUrl,
+  });
+
   const resolveLocalAgentProviders = () => buildLocalAgentProviderStatuses(
     config.subagents,
     getLocalAgentProviderAvailabilitySnapshot(process.env, config.subagents),
   );
+
+  const isGeminiCaller = async (extra: WireInput): Promise<boolean> => {
+    if (!isObjectValue(extra)) return false;
+
+    // SAFETY: The surrounding checks or construction already match this type.
+    const extraFields = extra as JsonObject;
+    const rawAuthInfo = extraFields.authInfo;
+    // SAFETY: The surrounding checks or construction already match this type.
+    const authInfo = isObjectValue(rawAuthInfo) ? (rawAuthInfo as JsonObject) : undefined;
+    const clientId = authInfo && isJsonString(authInfo.clientId) ? authInfo.clientId : undefined;
+
+    const client = clientId
+      ? await oauthProvider.clientsStore.getClient(clientId)
+      : undefined;
+
+    let userAgent: string | undefined;
+
+    if (extraFields.requestInfo instanceof globalThis.Request) {
+      userAgent = extraFields.requestInfo.headers.get("user-agent") ?? undefined;
+    } else if (isObjectValue(extraFields.requestInfo)) {
+      // SAFETY: The surrounding checks or construction already match this type.
+      const reqFields = extraFields.requestInfo as JsonObject;
+
+      if (reqFields.headers instanceof Headers) {
+        userAgent = reqFields.headers.get("user-agent") ?? undefined;
+      } else if (isObjectValue(reqFields.headers)) {
+        // SAFETY: The surrounding checks or construction already match this type.
+        const headerFields = reqFields.headers as JsonObject;
+        const rawUa = headerFields["user-agent"] ?? headerFields["User-Agent"];
+
+        if (isJsonString(rawUa)) {
+          userAgent = rawUa;
+        }
+      }
+    }
+
+    return isGeminiDeferredToolsHost({
+      clientName: client?.client_name,
+      redirectUris: client?.redirect_uris.map(String),
+      userAgent,
+    });
+  };
 
   const compileModernSurface = (name: ToolSurfaceName) => {
     const toolSurface = getToolSurface(config.experimentalCodeMode ? "codex" : name);
@@ -1181,6 +1314,8 @@ export function createServer(
         codeModeRegistry,
         codeModeExecutions,
         workspaceActivityJournal,
+        ephemeralFiles,
+        isGeminiCaller,
       );
     });
 
@@ -1339,6 +1474,8 @@ export function createServer(
     workspaces,
   }));
 
+  app.use(EPHEMERAL_FILES_PATH, createEphemeralFileRouter(ephemeralFiles));
+
   app.get("/healthz", (_req, res) => {
     res.json({ ok: true, name: "devspace" });
   });
@@ -1430,6 +1567,7 @@ export function createServer(
 
         await codeModeExecutions?.shutdown();
         await toolActivities.waitForIdle();
+        ephemeralFiles.clear();
         workspaceActivity.close();
         await processSessions.shutdown();
         oauthProvider.close();
