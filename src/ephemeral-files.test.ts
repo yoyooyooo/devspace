@@ -321,13 +321,17 @@ test("MCP read mints ephemeral fetch URLs for images and PDFs on remote publicBa
 
   // Persisted workspace activity journal redacts capability tokens.
   const activityStore = new WorkspaceActivityStore(fixture.stateDir);
-  t.after(() => activityStore.close());
-  const turns = listWorkspaceTurns(activityStore, String(workspaceId));
-  assert.ok(turns && turns.length > 0);
-  const recordedCalls = listTurnToolCalls(activityStore, String(workspaceId), turns[0]!.id);
-  const serializedCalls = JSON.stringify(recordedCalls);
-  assert.match(serializedCalls, /\/ephemeral-files\/\[redacted\]\/shot\.png/);
-  assert.doesNotMatch(serializedCalls, new RegExp(urlMatch[1]!.split("/")[2]!));
+
+  try {
+    const turns = listWorkspaceTurns(activityStore, String(workspaceId));
+    assert.ok(turns && turns.length > 0);
+    const recordedCalls = listTurnToolCalls(activityStore, String(workspaceId), turns[0]!.id);
+    const serializedCalls = JSON.stringify(recordedCalls);
+    assert.match(serializedCalls, /\/ephemeral-files\/\[redacted\]\/shot\.png/);
+    assert.doesNotMatch(serializedCalls, new RegExp(urlMatch[1]!.split("/")[2]!));
+  } finally {
+    activityStore.close();
+  }
 });
 
 test("MCP read omits ephemeral fetch URLs when publicBaseUrl is loopback", async (t) => {

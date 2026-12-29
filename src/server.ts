@@ -930,7 +930,7 @@ function registerMcpSurface(
 
       const hasImageContent = response.content.some((item) => item.type === "image");
 
-      const mintedImage = hasImageContent && media && ephemeralFiles
+      const mintedImage = media && ephemeralFiles
         ? ephemeralFiles.mint({
             absolutePath: readPath.absolutePath,
             allowedRoot,
@@ -940,6 +940,27 @@ function registerMcpSurface(
             ino: media.ino,
           })
         : undefined;
+
+      if (media && !hasImageContent) {
+        const existingText = contentText(response.content);
+        const hasCleanPiSummary = existingText.startsWith(`Read image file [${media.mimeType}]`);
+
+        const summaryBase = hasCleanPiSummary
+          ? `${existingText} (${formatByteSize(media.sizeBytes)})`
+          : `Read image file [${media.mimeType}] (${formatByteSize(media.sizeBytes)})`;
+
+        const fallbackSummary = mintedImage
+          ? `${summaryBase}\n${formatEphemeralFetchNotice(mintedImage)}`
+          : `${summaryBase}\nInline image rendering is unavailable for this file; configure an HTTPS publicBaseUrl for temporary fetch URLs or inspect with shell tools.`;
+
+        return {
+          ...response,
+          content: [textBlock(fallbackSummary)],
+          structuredContent: {
+            result: fallbackSummary,
+          },
+        };
+      }
 
       if (mintedImage && media) {
         const baseText = contentText(response.content);
