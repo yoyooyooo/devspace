@@ -240,11 +240,12 @@ test("ProcessSessionManager preserves multi-drain JSON documents across start an
   });
 
   const script = [
-    "process.stdout.write('[\\n');",
+    "const nl = String.fromCharCode(10);",
+    "process.stdout.write('[' + nl);",
     "setTimeout(() => {",
     "  const items = [];",
     "  for (let i = 0; i < 90; i++) items.push(JSON.stringify({ id: i, note: 'ok test_case_' + i + ' (4ms) padding_0123456789' }));",
-    "  process.stdout.write(items.join(',\\n') + '\\n]\\n');",
+    "  process.stdout.write(items.join(',' + nl) + nl + ']' + nl);",
     "  process.exit(0);",
     "}, 140);",
   ].join(" ");
