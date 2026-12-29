@@ -1,6 +1,7 @@
 import { isJsonString } from "./json-value.js";
 import type { JsonObject, WireInput } from "./json-value.js";
 import type { Request } from "express";
+import { redactEphemeralFilePath } from "./ephemeral-files.js";
 
 export type LogLevel = "silent" | "error" | "warn" | "info" | "debug";
 
@@ -75,7 +76,13 @@ export function requestIp(req: Request, trustProxy: TrustProxyMode): string | un
 }
 
 export function requestPath(req: Request): string {
-  return req.path || req.url.split("?")[0] || req.url;
+  const rawPath = req.originalUrl
+    ? req.originalUrl.split("?")[0] || req.originalUrl
+    : req.baseUrl
+      ? `${req.baseUrl}${req.path}`
+      : req.path || req.url.split("?")[0] || req.url;
+
+  return redactEphemeralFilePath(rawPath);
 }
 
 export function commandPreview(command: string): string {
