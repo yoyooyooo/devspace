@@ -31,7 +31,7 @@ test(
       "/bin/sh",
       [
         "-c",
-        `${nodeExecutable} -e "setTimeout(() => {}, 15000)" -- --token ${fakeGithubToken}; true`,
+        `${nodeExecutable} -e "setTimeout(() => {}, 15000)" -- --token ${fakeGithubToken} --password "probealpha probebeta"; true`,
       ],
       {
         detached: true,
@@ -60,6 +60,7 @@ test(
     const primaryLeaf = leaves[0]!;
     assert.notEqual(primaryLeaf.pid, child.pid);
     assert.equal(primaryLeaf.command.includes(fakeGithubToken), false);
+    assert.equal(primaryLeaf.command.includes("probebeta"), false);
     assert.match(primaryLeaf.command, /\[redacted\]/);
     assert.ok((primaryLeaf.rssMb ?? 0) > 0);
   },
@@ -231,6 +232,47 @@ test("ProcessSessionManager rescues middle errors in >120KB failing logs before 
   assert.match(snapshot.output, /FATAL: compilation failed in src\/core\/kernel\.ts:99:12/);
 });
 
+test("ProcessSessionManager preserves multi-drain JSON documents across start and final write", async (t) => {
+  const manager = new ProcessSessionManager();
+
+  t.after(async () => {
+    await manager.shutdown();
+  });
+
+  const script = [
+    "process.stdout.write('[\\n');",
+    "setTimeout(() => {",
+    "  const items = [];",
+    "  for (let i = 0; i < 90; i++) items.push(JSON.stringify({ id: i, note: 'ok test_case_' + i + ' (4ms) padding_0123456789' }));",
+    "  process.stdout.write(items.join(',\\n') + '\\n]\\n');",
+    "  process.exit(0);",
+    "}, 140);",
+  ].join(" ");
+
+  const first = await manager.start({
+    workspaceId: "ws-split-json",
+    cwd: process.cwd(),
+    command: `${nodeExecutable} -e ${JSON.stringify(script)}`,
+    yieldTimeMs: 40,
+  });
+
+  assert.equal(first.running, true);
+  assert.ok(first.sessionId);
+
+  const second = await manager.write({
+    workspaceId: "ws-split-json",
+    sessionId: first.sessionId,
+    yieldTimeMs: 3_000,
+  });
+
+  assert.equal(second.running, false);
+  assert.equal(second.outputDehydrated, undefined);
+  const combined = `${first.output}${second.output}`;
+  // SAFETY: The test child writes a JSON array of `{ id: number }` objects.
+  const parsed = JSON.parse(combined) as Array<{ id: number }>;
+  assert.equal(parsed.length, 90);
+});
+
 test("MCP and Code Mode validate dehydrated outputs, raw_output bypass, and silent-timeout leaf snapshots", async (t) => {
   const { client, project } = await createProcessMcpFixture(t, true);
 
@@ -252,7 +294,7 @@ test("MCP and Code Mode validate dehydrated outputs, raw_output bypass, and sile
       yield_time_ms: 10_000,
       code: `
         const noisy = await tools.exec_command({
-          cmd: ${JSON.stringify(`${nodeExecutable} -e "for (let i = 0; i < 120; i++) console.log('routine passing line ' + i + ' padding_0123456789'); console.log('Summary: 120 passed');"`)}
+          cmd: ${JSON.stringify(`${nodeExecutable} -e "for (let i = 0; i < 120; i++) console.log('ok test_case_' + i + ' (3ms) routine passing line padding_0123456789'); console.log('Summary: 120 passed');"`)}
         });
         const raw = await tools.exec_command({
           cmd: ${JSON.stringify(`${nodeExecutable} -e "for (let i = 0; i < 80; i++) console.log('same-line-padding-0123456789');"`)} ,

@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import koffi from "koffi";
 import { optionalFields } from "./json-value.js";
-import { redactSecretText } from "./secret-redaction.js";
+import { REDACTED, redactSecretText } from "./secret-redaction.js";
 
 const MAX_TREE_DEPTH = 16;
 const MAX_SUBTREE_PIDS = 256;
@@ -28,6 +28,15 @@ const DARWIN_SSTOP = 4;
 const DARWIN_SZOMB = 5;
 
 const LINUX_CLK_TCK_NS = 10_000_000n;
+
+const SECRET_STANDALONE_FLAG_PATTERN =
+  /^--(?:[a-z0-9]+-)*(?:password|passwd|token|secret|api-?key|access-?key|secret-?key|private-?key)$/i;
+
+const SECRET_INLINE_FLAG_PATTERN =
+  /^(--(?:[a-z0-9]+-)*(?:password|passwd|token|secret|api-?key|access-?key|secret-?key|private-?key)=)([\s\S]+)$/i;
+
+const SECRET_INLINE_ENV_PATTERN =
+  /^([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|SECRET_?KEY|PRIVATE_?KEY|CREDENTIALS?)=)(?!\$)([\s\S]+)$/;
 
 export interface CpuSample {
   readonly cpuTimeNs: bigint;
@@ -179,8 +188,45 @@ function formatArgvPreview(args: readonly string[]): string {
 
   const executable = args[0]!;
   const shortExec = executable.includes("/") ? (basename(executable) || executable) : executable;
+  const sanitizedArgs: string[] = [shortExec];
+  let maskNextValue = false;
 
-  return [shortExec, ...args.slice(1)].join(" ");
+  for (let index = 1; index < args.length; index += 1) {
+    const token = args[index]!;
+
+    if (maskNextValue) {
+      maskNextValue = false;
+
+      if (!token.startsWith("-")) {
+        sanitizedArgs.push(REDACTED);
+        continue;
+      }
+    }
+
+    if (SECRET_STANDALONE_FLAG_PATTERN.test(token)) {
+      sanitizedArgs.push(token);
+      maskNextValue = true;
+      continue;
+    }
+
+    const inlineFlag = SECRET_INLINE_FLAG_PATTERN.exec(token);
+
+    if (inlineFlag?.[1]) {
+      sanitizedArgs.push(`${inlineFlag[1]}${REDACTED}`);
+      continue;
+    }
+
+    const inlineEnv = SECRET_INLINE_ENV_PATTERN.exec(token);
+
+    if (inlineEnv?.[1]) {
+      sanitizedArgs.push(`${inlineEnv[1]}${REDACTED}`);
+      continue;
+    }
+
+    sanitizedArgs.push(redactSecretText(token));
+  }
+
+  return sanitizedArgs.join(" ");
 }
 
 function readDarwinCommandArgs(lib: DarwinProcLib, pid: number, fallbackComm: string): string {
