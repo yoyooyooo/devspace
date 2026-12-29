@@ -168,6 +168,16 @@
           "type": "integer",
           "minimum": 1000,
           "maximum": 60000
+        },
+        "outputDehydration": {
+          "default": true,
+          "description": "Clean carriage-return progress overwrites and fold repetitive boilerplate on completed command output while preserving warnings, error hunks, and structured JSON/diff payloads.",
+          "type": "boolean"
+        },
+        "silentTimeoutDiagnostics": {
+          "default": true,
+          "description": "When a command remains running and produces no output across a >=1000ms yield window, attach a redacted snapshot of up to 2 active leaf subprocesses.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false

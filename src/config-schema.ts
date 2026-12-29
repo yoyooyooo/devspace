@@ -60,6 +60,14 @@ const toolsConfigSchema = z.object({
     description:
       "Maximum yield_time_ms accepted by exec_command, write_stdin, and poll_process (1000..60000).",
   }),
+  outputDehydration: z.boolean().default(true).meta({
+    description:
+      "Clean carriage-return progress overwrites and fold repetitive boilerplate on completed command output while preserving warnings, error hunks, and structured JSON/diff payloads.",
+  }),
+  silentTimeoutDiagnostics: z.boolean().default(true).meta({
+    description:
+      "When a command remains running and produces no output across a >=1000ms yield window, attach a redacted snapshot of up to 2 active leaf subprocesses.",
+  }),
 }).strict().prefault({});
 
 const uiConfigSchema = z.object({

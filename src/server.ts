@@ -277,8 +277,12 @@ function normalizeCachedToolArguments(body: WireInput): boolean {
 
   const aliases: Array<[string, string]> = [["workspaceId", "workspace_id"]];
 
-  if (call.name === "exec_command" || call.name === "write_stdin") {
-    aliases.push(["yieldTimeMs", "yield_time_ms"], ["maxOutputTokens", "max_output_tokens"]);
+  if (call.name === "exec_command" || call.name === "write_stdin" || call.name === "poll_process") {
+    aliases.push(
+      ["yieldTimeMs", "yield_time_ms"],
+      ["maxOutputTokens", "max_output_tokens"],
+      ["rawOutput", "raw_output"],
+    );
     aliases.push(
       call.name === "exec_command"
         ? ["workingDirectory", "working_directory"]
@@ -1255,6 +1259,8 @@ export function createServer(
 
   const processSessions = new ProcessSessionManager({
     maxYieldTimeMs: config.maxProcessYieldMs,
+    outputDehydration: config.outputDehydration,
+    silentTimeoutDiagnostics: config.silentTimeoutDiagnostics,
   });
 
   const codeModeRegistry = config.experimentalCodeMode ? new CodeModeRegistry() : undefined;

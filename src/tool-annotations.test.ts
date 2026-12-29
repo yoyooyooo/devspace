@@ -53,6 +53,8 @@ async function annotationFixture(
 
   const processSessions = new ProcessSessionManager({
     maxYieldTimeMs: config.maxProcessYieldMs,
+    outputDehydration: config.outputDehydration,
+    silentTimeoutDiagnostics: config.silentTimeoutDiagnostics,
   });
 
   const server = createMcpServer(

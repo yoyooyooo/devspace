@@ -1,4 +1,5 @@
 import { isJsonString, isObjectValue, isJsonNumber, optionalFields, jsonKind } from "./json-value.js";
+import { REDACTED, SECRET_KEY_PATTERN, redactSecretText } from "./secret-redaction.js";
 import { unsafeNarrow } from "./unsafe-narrow.js";
 import type { JsonObject, WireInput } from "./json-value.js";
 import { conversationScopeIdFromRequestMeta } from "./request-meta.js";
@@ -20,31 +21,6 @@ interface SerializedError {
 
 const MAX_STRING_LENGTH = 8 * 1024;
 const MAX_RECORD_LENGTH = 64 * 1024;
-const REDACTED = "[redacted]";
-const SECRET_KEY_PATTERN = /(token|secret|password|passwd|authorization|cookie|credential|api[_-]?key|private[_-]?key)/i;
-
-// Value patterns are deliberately shape- or context-bound (an Authorization
-// header, an env-var name, a credential flag) so ordinary prose and source code
-// such as "Basic functionality" or `MAX_TOKENS=4096` survive intact. A pattern's
-// replacement may keep its leading context via $1.
-const SECRET_VALUE_PATTERNS: Array<[RegExp, string]> = [
-  [/\b(Authorization["']?\s*[:=]\s*["']?)(?:Bearer|Basic|Token|Digest)\s+[^\s"']+/gi, `$1${REDACTED}`],
-  [/\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/g, `Bearer ${REDACTED}`],
-  // ALL_CAPS env assignment whose name ends in a secret word: API_KEY=…, export GITHUB_TOKEN="…".
-  // MAX_TOKENS=… and values that defer to another variable ($VAR, $(cmd)) are left alone.
-  [/\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|SECRET_?KEY|PRIVATE_?KEY|CREDENTIALS?)=)(?!\$)(?:"[^"]*"|'[^']*'|[^\s"'`;&|)]+)/g, `$1${REDACTED}`],
-  // CLI credential flags: --password hunter2, --api-key=abc. --password-stdin takes no value.
-  [/(--(?:[a-z0-9]+-)*(?:password|passwd|token|secret|api-?key|access-?key|secret-?key|private-?key)(?:\s+|=))(?![-$])(?:"[^"]*"|'[^']*'|[^\s"'`;&|)]+)/gi, `$1${REDACTED}`],
-  // Credentials embedded in a URL: https://user:pass@host.
-  [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s:@/?#]+:[^\s@/?#]+@/gi, `$1${REDACTED}@`],
-  [/(\/ephemeral-files\/)[A-Za-z0-9_-]{32,}/gi, `$1${REDACTED}`],
-  [/\b(sk|pk|rk)-[A-Za-z0-9_-]{16,}/g, REDACTED],
-  [/\bgh[pousr]_[A-Za-z0-9]{20,}/g, REDACTED],
-  [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, REDACTED],
-  [/\bxox[abprs]-[A-Za-z0-9-]{10,}/g, REDACTED],
-  [/\bAKIA[0-9A-Z]{16}\b/g, REDACTED],
-  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, REDACTED],
-];
 
 /**
  * Records every registered MCP tool call into the open turn of its workspace.
@@ -231,11 +207,7 @@ function redact(value: WireInput, depth: number): WireInput {
 }
 
 function redactString(value: string): string {
-  let redacted = value;
-
-  for (const [pattern, replacement] of SECRET_VALUE_PATTERNS) {
-    redacted = redacted.replace(pattern, replacement);
-  }
+  const redacted = redactSecretText(value);
 
   return redacted.length > MAX_STRING_LENGTH
     ? `${redacted.slice(0, MAX_STRING_LENGTH)}… [truncated ${redacted.length - MAX_STRING_LENGTH} chars]`
