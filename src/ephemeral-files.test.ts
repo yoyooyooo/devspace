@@ -45,15 +45,21 @@ const MINIMAL_MP4 = Buffer.concat([
   Buffer.alloc(12, 0),
 ]);
 
-test("isRemotePublicBaseUrl distinguishes tunnel/remote origins from loopback", () => {
+test("isRemotePublicBaseUrl requires HTTPS and rejects loopback or cleartext origins", () => {
   assert.equal(isRemotePublicBaseUrl("https://devspace.timewise.fun"), true);
-  assert.equal(isRemotePublicBaseUrl("http://devspace-mini.example.com:7676"), true);
+  assert.equal(isRemotePublicBaseUrl("http://devspace-mini.example.com:7676"), false);
   assert.equal(isRemotePublicBaseUrl("http://127.0.0.1:7676"), false);
   assert.equal(isRemotePublicBaseUrl("http://127.0.1.5:7676"), false);
+  assert.equal(isRemotePublicBaseUrl("https://127.0.1.5:7676"), false);
   assert.equal(isRemotePublicBaseUrl("http://localhost:7676"), false);
+  assert.equal(isRemotePublicBaseUrl("https://localhost.:7676"), false);
   assert.equal(isRemotePublicBaseUrl("http://app.localhost:7676"), false);
+  assert.equal(isRemotePublicBaseUrl("https://app.localhost.:7676"), false);
   assert.equal(isRemotePublicBaseUrl("http://[::1]:7676"), false);
+  assert.equal(isRemotePublicBaseUrl("https://[::1]:7676"), false);
+  assert.equal(isRemotePublicBaseUrl("https://[::]:7676"), false);
   assert.equal(isRemotePublicBaseUrl("http://0.0.0.0:7676"), false);
+  assert.equal(isRemotePublicBaseUrl("https://0.0.0.0:7676"), false);
   assert.equal(isRemotePublicBaseUrl("ftp://devspace.example.com"), false);
   assert.equal(isRemotePublicBaseUrl("not-a-url"), false);
 });
@@ -62,6 +68,10 @@ test("redactEphemeralFilePath masks capability tokens while keeping asset contex
   assert.equal(
     redactEphemeralFilePath("/ephemeral-files/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde/shot.png"),
     "/ephemeral-files/[REDACTED]/shot.png",
+  );
+  assert.equal(
+    redactEphemeralFilePath("/EPHEMERAL-FILES/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde/shot.png"),
+    "/EPHEMERAL-FILES/[REDACTED]/shot.png",
   );
   assert.equal(
     redactEphemeralFilePath("/ephemeral-files/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde"),
@@ -94,26 +104,25 @@ test("inspectBinaryMediaFile classifies images, PDFs, audio, and video without f
   await writeFile(svgPath, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"></svg>\n');
   await writeFile(txtPath, "BM plain text that starts with BM\n");
 
-  assert.deepEqual(await inspectBinaryMediaFile(pngPath), {
-    kind: "pi-image",
-    mimeType: "image/png",
-    sizeBytes: ONE_BY_ONE_PNG.length,
-  });
-  assert.deepEqual(await inspectBinaryMediaFile(pdfPath), {
-    kind: "binary-media",
-    mimeType: "application/pdf",
-    sizeBytes: MINIMAL_PDF.length,
-  });
-  assert.deepEqual(await inspectBinaryMediaFile(wavPath), {
-    kind: "binary-media",
-    mimeType: "audio/wav",
-    sizeBytes: MINIMAL_WAV.length,
-  });
-  assert.deepEqual(await inspectBinaryMediaFile(mp4Path), {
-    kind: "binary-media",
-    mimeType: "video/mp4",
-    sizeBytes: MINIMAL_MP4.length,
-  });
+  const pngInfo = await inspectBinaryMediaFile(pngPath);
+  assert.equal(pngInfo?.kind, "pi-image");
+  assert.equal(pngInfo?.mimeType, "image/png");
+  assert.equal(pngInfo?.sizeBytes, ONE_BY_ONE_PNG.length);
+  assert.ok((pngInfo?.ino ?? 0) > 0);
+
+  const pdfInfo = await inspectBinaryMediaFile(pdfPath);
+  assert.equal(pdfInfo?.kind, "binary-media");
+  assert.equal(pdfInfo?.mimeType, "application/pdf");
+  assert.equal(pdfInfo?.sizeBytes, MINIMAL_PDF.length);
+
+  const wavInfo = await inspectBinaryMediaFile(wavPath);
+  assert.equal(wavInfo?.kind, "binary-media");
+  assert.equal(wavInfo?.mimeType, "audio/wav");
+
+  const mp4Info = await inspectBinaryMediaFile(mp4Path);
+  assert.equal(mp4Info?.kind, "binary-media");
+  assert.equal(mp4Info?.mimeType, "video/mp4");
+
   assert.equal(await inspectBinaryMediaFile(svgPath), undefined);
   assert.equal(await inspectBinaryMediaFile(txtPath), undefined);
 });

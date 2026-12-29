@@ -455,11 +455,6 @@ export function createMcpServer(
 
   const codeModeRegistry = config.experimentalCodeMode ? new CodeModeRegistry() : undefined;
   const codeModeExecutions = codeModeRegistry ? new CodeModeExecutions(codeModeRegistry, processSessions) : undefined;
-
-  const ephemeralFiles = new EphemeralFileRegistry({
-    publicBaseUrl: config.publicBaseUrl,
-  });
-
   registerMcpSurface(
     server,
     config,
@@ -473,23 +468,22 @@ export function createMcpServer(
     codeModeRegistry,
     codeModeExecutions,
     workspaceActivityJournal,
-    ephemeralFiles,
   );
 
-  // Ephemeral file tickets and running scripts must not outlive the MCP server.
-  const close = server.close.bind(server);
-  server.close = async () => {
-    ephemeralFiles.clear();
-    await codeModeExecutions?.shutdown();
-    await close();
-  };
+  if (codeModeExecutions) {
+    // Scripts and the commands they start must not outlive the MCP server that ran them.
+    const close = server.close.bind(server);
+    server.close = async () => {
+      await codeModeExecutions.shutdown();
+      await close();
+    };
 
-  const onclose = server.server.onclose;
-  server.server.onclose = () => {
-    onclose?.();
-    ephemeralFiles.clear();
-    void codeModeExecutions?.shutdown();
-  };
+    const onclose = server.server.onclose;
+    server.server.onclose = () => {
+      onclose?.();
+      void codeModeExecutions.shutdown();
+    };
+  }
 
   return server;
 }
@@ -831,6 +825,9 @@ function registerMcpSurface(
           config.skillsEnabled
             ? "If available skills were returned and a task matches one, read the returned skill path before proceeding."
             : "",
+          ephemeralFiles?.isEnabled()
+            ? "For images, PDFs, audio, and video, returns a short-lived HTTPS fetch URL when direct inline rendering is unavailable."
+            : "",
         ]
           .filter(Boolean)
           .join(" "),
@@ -879,15 +876,16 @@ function registerMcpSurface(
           allowedRoot,
           mimeType: media.mimeType,
           sizeBytes: media.sizeBytes,
+          dev: media.dev,
+          ino: media.ino,
         });
 
         const summaryLines = [
           `Read binary media file [${media.mimeType}] (${formatByteSize(media.sizeBytes)})`,
+          minted
+            ? formatEphemeralFetchNotice(minted)
+            : "Binary media cannot be decoded as UTF-8 text; configure an HTTPS publicBaseUrl for temporary fetch URLs or inspect with shell tools.",
         ];
-
-        if (minted) {
-          summaryLines.push(formatEphemeralFetchNotice(minted));
-        }
 
         const summary = summaryLines.join("\n");
 
@@ -938,6 +936,8 @@ function registerMcpSurface(
             allowedRoot,
             mimeType: media.mimeType,
             sizeBytes: media.sizeBytes,
+            dev: media.dev,
+            ino: media.ino,
           })
         : undefined;
 
@@ -946,10 +946,18 @@ function registerMcpSurface(
         const enrichedText = `${baseText} (${formatByteSize(media.sizeBytes)})\n${formatEphemeralFetchNotice(mintedImage)}`;
         const includeInContent = isGeminiCaller ? await isGeminiCaller(extra) : false;
 
+        let replacedFirstText = false;
+
         const content: ToolContent[] = includeInContent
-          ? response.content.map((item) =>
-              item.type === "text" ? textBlock(enrichedText) : item,
-            )
+          ? response.content.map((item) => {
+              if (item.type === "text" && !replacedFirstText) {
+                replacedFirstText = true;
+
+                return textBlock(enrichedText);
+              }
+
+              return item;
+            })
           : response.content;
 
         return {
@@ -1256,45 +1264,49 @@ export function createServer(
   );
 
   const isGeminiCaller = async (extra: WireInput): Promise<boolean> => {
-    if (!isObjectValue(extra)) return false;
+    try {
+      if (!isObjectValue(extra)) return false;
 
-    // SAFETY: The surrounding checks or construction already match this type.
-    const extraFields = extra as JsonObject;
-    const rawAuthInfo = extraFields.authInfo;
-    // SAFETY: The surrounding checks or construction already match this type.
-    const authInfo = isObjectValue(rawAuthInfo) ? (rawAuthInfo as JsonObject) : undefined;
-    const clientId = authInfo && isJsonString(authInfo.clientId) ? authInfo.clientId : undefined;
-
-    const client = clientId
-      ? await oauthProvider.clientsStore.getClient(clientId)
-      : undefined;
-
-    let userAgent: string | undefined;
-
-    if (extraFields.requestInfo instanceof globalThis.Request) {
-      userAgent = extraFields.requestInfo.headers.get("user-agent") ?? undefined;
-    } else if (isObjectValue(extraFields.requestInfo)) {
       // SAFETY: The surrounding checks or construction already match this type.
-      const reqFields = extraFields.requestInfo as JsonObject;
+      const extraFields = extra as JsonObject;
+      const rawAuthInfo = extraFields.authInfo;
+      // SAFETY: The surrounding checks or construction already match this type.
+      const authInfo = isObjectValue(rawAuthInfo) ? (rawAuthInfo as JsonObject) : undefined;
+      const clientId = authInfo && isJsonString(authInfo.clientId) ? authInfo.clientId : undefined;
 
-      if (reqFields.headers instanceof Headers) {
-        userAgent = reqFields.headers.get("user-agent") ?? undefined;
-      } else if (isObjectValue(reqFields.headers)) {
+      const client = clientId
+        ? await oauthProvider.clientsStore.getClient(clientId)
+        : undefined;
+
+      let userAgent: string | undefined;
+
+      if (extraFields.requestInfo instanceof globalThis.Request) {
+        userAgent = extraFields.requestInfo.headers.get("user-agent") ?? undefined;
+      } else if (isObjectValue(extraFields.requestInfo)) {
         // SAFETY: The surrounding checks or construction already match this type.
-        const headerFields = reqFields.headers as JsonObject;
-        const rawUa = headerFields["user-agent"] ?? headerFields["User-Agent"];
+        const reqFields = extraFields.requestInfo as JsonObject;
 
-        if (isJsonString(rawUa)) {
-          userAgent = rawUa;
+        if (reqFields.headers instanceof Headers) {
+          userAgent = reqFields.headers.get("user-agent") ?? undefined;
+        } else if (isObjectValue(reqFields.headers)) {
+          // SAFETY: The surrounding checks or construction already match this type.
+          const headerFields = reqFields.headers as JsonObject;
+          const rawUa = headerFields["user-agent"] ?? headerFields["User-Agent"];
+
+          if (isJsonString(rawUa)) {
+            userAgent = rawUa;
+          }
         }
       }
-    }
 
-    return isGeminiDeferredToolsHost({
-      clientName: client?.client_name,
-      redirectUris: client?.redirect_uris.map(String),
-      userAgent,
-    });
+      return isGeminiDeferredToolsHost({
+        clientName: client?.client_name,
+        redirectUris: client?.redirect_uris.map(String),
+        userAgent,
+      });
+    } catch {
+      return false;
+    }
   };
 
   const compileModernSurface = (name: ToolSurfaceName) => {
