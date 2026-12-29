@@ -37,7 +37,7 @@ const SECRET_VALUE_PATTERNS: Array<[RegExp, string]> = [
   [/(--(?:[a-z0-9]+-)*(?:password|passwd|token|secret|api-?key|access-?key|secret-?key|private-?key)(?:\s+|=))(?![-$])(?:"[^"]*"|'[^']*'|[^\s"'`;&|)]+)/gi, `$1${REDACTED}`],
   // Credentials embedded in a URL: https://user:pass@host.
   [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s:@/?#]+:[^\s@/?#]+@/gi, `$1${REDACTED}@`],
-  [/(\/ephemeral-files\/)[A-Za-z0-9_-]{32,}/g, `$1${REDACTED}`],
+  [/(\/ephemeral-files\/)[A-Za-z0-9_-]{32,}/gi, `$1${REDACTED}`],
   [/\b(sk|pk|rk)-[A-Za-z0-9_-]{16,}/g, REDACTED],
   [/\bgh[pousr]_[A-Za-z0-9]{20,}/g, REDACTED],
   [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, REDACTED],

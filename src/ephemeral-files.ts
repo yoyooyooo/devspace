@@ -3,8 +3,8 @@ import { constants as fsConstants } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { basename, extname } from "node:path";
 import express, { type Request, type Response, type Router } from "express";
-import { isJsonString } from "./json-value.js";
-import { resolveCanonicalAllowedPath } from "./roots.js";
+import { isErrorValue, isJsonString, type WireInput } from "./json-value.js";
+import { AccessDeniedError, resolveCanonicalAllowedPath } from "./roots.js";
 
 export const EPHEMERAL_FILES_PATH = "/ephemeral-files";
 export const DEFAULT_EPHEMERAL_FILE_TTL_MS = 90_000;
@@ -20,6 +20,8 @@ export interface BinaryMediaInspection {
   kind: "pi-image" | "binary-media";
   mimeType: string;
   sizeBytes: number;
+  dev: number;
+  ino: number;
 }
 
 export interface EphemeralFileTarget {
@@ -27,6 +29,8 @@ export interface EphemeralFileTarget {
   allowedRoot: string;
   mimeType: string;
   sizeBytes: number;
+  dev?: number;
+  ino?: number;
 }
 
 export interface MintedEphemeralFile {
@@ -52,6 +56,8 @@ interface EphemeralTicket {
   fileName: string;
   expiresAt: number;
   remainingReads: number;
+  dev?: number;
+  ino?: number;
 }
 
 export function isRemotePublicBaseUrl(publicBaseUrl: string): boolean {
@@ -59,11 +65,14 @@ export function isRemotePublicBaseUrl(publicBaseUrl: string): boolean {
 
   if (!parsed) return false;
 
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+  if (parsed.protocol !== "https:") {
     return false;
   }
 
-  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const host = parsed.hostname
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "")
+    .toLowerCase();
 
   if (!host) return false;
 
@@ -71,7 +80,10 @@ export function isRemotePublicBaseUrl(publicBaseUrl: string): boolean {
     host === "localhost" ||
     host.endsWith(".localhost") ||
     host === "0.0.0.0" ||
+    host === "::" ||
     host === "::1" ||
+    host.startsWith("::ffff:127.") ||
+    host === "::ffff:7f00:1" ||
     LOOPBACK_IPV4_PATTERN.test(host)
   ) {
     return false;
@@ -81,7 +93,7 @@ export function isRemotePublicBaseUrl(publicBaseUrl: string): boolean {
 }
 
 export function redactEphemeralFilePath(path: string): string {
-  return path.replace(/(\/ephemeral-files\/)[^/?#]+/, "$1[REDACTED]");
+  return path.replace(/(\/ephemeral-files\/)[^/?#]+/gi, "$1[REDACTED]");
 }
 
 export function formatByteSize(bytes: number): string {
@@ -119,6 +131,8 @@ export async function inspectBinaryMediaFile(
       kind: detected.kind,
       mimeType: detected.mimeType,
       sizeBytes: stats.size,
+      dev: stats.dev,
+      ino: stats.ino,
     };
   } catch {
     return undefined;
@@ -184,6 +198,8 @@ export class EphemeralFileRegistry {
       fileName,
       expiresAt: timestamp + this.ttlMs,
       remainingReads: this.maxReads,
+      dev: target.dev,
+      ino: target.ino,
     });
 
     return {
@@ -291,7 +307,11 @@ export function createEphemeralFileRouter(registry: EphemeralFileRegistry): Rout
       handle = await open(canonicalPath, openReadFlags());
       const stats = await handle.stat();
 
-      if (!stats.isFile() || stats.size <= 0 || stats.size > registry.maxFileBytes) {
+      const inodeChanged =
+        (ticket.ino !== undefined && ticket.ino > 0 && stats.ino > 0 && stats.ino !== ticket.ino) ||
+        (ticket.dev !== undefined && ticket.dev > 0 && stats.dev > 0 && stats.dev !== ticket.dev);
+
+      if (inodeChanged || !stats.isFile() || stats.size <= 0 || stats.size > registry.maxFileBytes) {
         await handle.close().catch(() => undefined);
         handle = undefined;
         registry.delete(token);
@@ -342,9 +362,12 @@ export function createEphemeralFileRouter(registry: EphemeralFileRegistry): Rout
 
       res.status(200);
       stream.pipe(res);
-    } catch {
+    } catch (error) {
       await handle?.close().catch(() => undefined);
-      registry.delete(token);
+
+      if (isPermanentFileAccessFailure(error)) {
+        registry.delete(token);
+      }
 
       if (!res.headersSent) {
         sendNotFound(res);
@@ -371,6 +394,24 @@ function openReadFlags(): number {
   }
 
   return fsConstants.O_RDONLY;
+}
+
+function isPermanentFileAccessFailure(error: WireInput): boolean {
+  if (error instanceof AccessDeniedError) return true;
+
+  if (!isErrorValue(error)) return false;
+
+  // SAFETY: Node system errors expose a string `code` field on Error instances.
+  const code = (error as NodeJS.ErrnoException).code;
+
+  return (
+    code === "ENOENT" ||
+    code === "ELOOP" ||
+    code === "ENOTDIR" ||
+    code === "EISDIR" ||
+    code === "EACCES" ||
+    code === "EPERM"
+  );
 }
 
 function setEphemeralSecurityHeaders(res: Response): void {
@@ -488,7 +529,7 @@ function classifyBinaryMediaHeader(
   }
 
   if (extension === ".bmp" && header.length >= 2 && header[0] === 0x42 && header[1] === 0x4d) {
-    return { kind: "binary-media", mimeType: "image/bmp" };
+    return { kind: "pi-image", mimeType: "image/bmp" };
   }
 
   if (header.length >= 4) {
