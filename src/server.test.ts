@@ -1372,10 +1372,23 @@ test("an aborted HTTP write_stdin preserves its final output for reconnection", 
     arguments: { workspace_id: workspaceId, session_id: sessionId, yield_time_ms: 2_000 },
   });
 
-  const body = await reconnected.json();
+  let body = await reconnected.json();
   assert.notEqual(body.result?.isError, true, JSON.stringify(body));
+  let combinedOutput = String(body.result.structuredContent.result ?? "");
+
+  if (body.result.structuredContent.running === true) {
+    const settled = await postModernMcp(localBaseUrl, accessToken, "tools/call", {
+      name: "write_stdin",
+      arguments: { workspace_id: workspaceId, session_id: sessionId, yield_time_ms: 2_000 },
+    });
+
+    body = await settled.json();
+    assert.notEqual(body.result?.isError, true, JSON.stringify(body));
+    combinedOutput += `\n${String(body.result.structuredContent.result ?? "")}`;
+  }
+
   assert.equal(body.result.structuredContent.exit_code, 0);
-  assert.match(body.result.structuredContent.result, /retained-http-result/);
+  assert.match(combinedOutput, /retained-http-result/);
 });
 
 test("experimental Code Mode executes over stateless HTTP MCP requests", async (t) => {

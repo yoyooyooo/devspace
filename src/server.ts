@@ -1593,8 +1593,6 @@ export function createServer(
     runtimeControlToken,
   }));
 
-  app.use(express.json());
-
   app.use(
     mcpAuthRouter({
       provider: oauthProvider,
@@ -1765,12 +1763,26 @@ function createDevspaceExpressApp(options: {
 } = {}): Express {
   const host = options.host ?? "127.0.0.1";
   const app = express();
+  const jsonMiddleware = express.json();
 
   if (options.allowedHosts) {
     app.use(hostHeaderAllowlistMiddleware(options.allowedHosts));
   } else if (host === "127.0.0.1" || host === "localhost" || host === "::1") {
     app.use(hostHeaderAllowlistMiddleware(["localhost", "127.0.0.1", "[::1]"]));
   }
+
+  app.use((req: Request, res: Response, next: NextFunction): void => {
+    if (
+      req.path === EPHEMERAL_UPLOADS_PATH
+      || req.path.startsWith(`${EPHEMERAL_UPLOADS_PATH}/`)
+    ) {
+      next();
+
+      return;
+    }
+
+    jsonMiddleware(req, res, next);
+  });
 
   return app;
 }
