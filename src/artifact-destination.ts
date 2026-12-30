@@ -4,13 +4,17 @@ import {
   lstat,
   open,
   readdir,
+  rename,
   unlink,
   type FileHandle,
 } from "node:fs/promises";
 import { join } from "node:path";
 import { ArtifactError } from "./artifact-error.js";
+import type { WireInput } from "./json-value.js";
 
 const NO_FOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+
+export type ArtifactEntryKind = "missing" | "regular_file" | "non_regular";
 
 export interface ArtifactFile {
   writeAll(buffer: Buffer, position: number): Promise<void>;
@@ -30,7 +34,9 @@ export interface ArtifactEntry {
 export interface ArtifactDestinationDirectory {
   createExclusiveFile(name: string, mode: number): Promise<ArtifactFile>;
   statRegularFile(name: string): Promise<ArtifactEntry | undefined>;
+  inspectEntryKind(name: string): Promise<ArtifactEntryKind>;
   link(sourceName: string, destinationName: string): Promise<void>;
+  replaceRegularFile(sourceName: string, destinationName: string): Promise<void>;
   unlink(name: string): Promise<void>;
   listEntries(): Promise<readonly string[]>;
   close(): Promise<void>;
@@ -40,6 +46,21 @@ export function createPathArtifactDestinationDirectory(
   anchorPath: string,
   close: () => Promise<void>,
 ): ArtifactDestinationDirectory {
+  const inspectEntryKind = async (name: string): Promise<ArtifactEntryKind> => {
+    let entry: Stats;
+
+    try {
+      entry = await lstat(join(anchorPath, name));
+    } catch (error) {
+      if (isNodeError(error) && error.code === "ENOENT") return "missing";
+      throw error;
+    }
+
+    return !entry.isSymbolicLink() && entry.isFile()
+      ? "regular_file"
+      : "non_regular";
+  };
+
   return {
     async createExclusiveFile(name, mode) {
       const handle = await open(
@@ -64,8 +85,21 @@ export function createPathArtifactDestinationDirectory(
         ? artifactEntryFromStats(entry)
         : undefined;
     },
+    inspectEntryKind,
     link(sourceName, destinationName) {
       return link(join(anchorPath, sourceName), join(anchorPath, destinationName));
+    },
+    async replaceRegularFile(sourceName, destinationName) {
+      const existingKind = await inspectEntryKind(destinationName);
+
+      if (existingKind === "non_regular") {
+        throw new ArtifactError(
+          "artifact_destination_unsafe",
+          "Artifact destination is not a regular file.",
+        );
+      }
+
+      await rename(join(anchorPath, sourceName), join(anchorPath, destinationName));
     },
     unlink(name) {
       return unlink(join(anchorPath, name));
@@ -136,6 +170,6 @@ function artifactFileFromHandle(handle: FileHandle): ArtifactFile {
   };
 }
 
-function isNodeError(error: unknown): error is NodeJS.ErrnoException {
+function isNodeError(error: WireInput): error is NodeJS.ErrnoException {
   return error instanceof Error && "code" in error;
 }
