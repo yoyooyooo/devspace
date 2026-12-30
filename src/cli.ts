@@ -794,8 +794,11 @@ async function runPrepareUpload(args: string[]): Promise<void> {
   const config = loadConfig();
   const { EPHEMERAL_UPLOADS_PATH, readRuntimeControlFile } = await import("./ephemeral-uploads.js");
   const ctl = readRuntimeControlFile(config.stateDir);
-  const scope = resolveCliWorkspaceContext(config.allowedRoots);
-  const effectiveWorkspaceId = workspaceId ?? scope.workspaceId;
+  const effectiveWorkspaceId = workspaceId ?? (process.env.DEVSPACE_WORKSPACE_ID?.trim() || undefined);
+
+  const fallbackWorkspaceRoot = effectiveWorkspaceId
+    ? undefined
+    : resolveCliWorkspaceContext(config.allowedRoots).workspaceRoot;
 
   const response = await fetch(`http://${ctl.host}:${ctl.port}${EPHEMERAL_UPLOADS_PATH}/_mint`, {
     method: "POST",
@@ -806,7 +809,7 @@ async function runPrepareUpload(args: string[]): Promise<void> {
     },
     body: JSON.stringify({
       ...optionalFields(effectiveWorkspaceId ? { workspace_id: effectiveWorkspaceId } : undefined),
-      ...optionalFields(!effectiveWorkspaceId ? { workspace_root: scope.workspaceRoot } : undefined),
+      ...optionalFields(fallbackWorkspaceRoot ? { workspace_root: fallbackWorkspaceRoot } : undefined),
       path: targetPath,
       overwrite,
     }),

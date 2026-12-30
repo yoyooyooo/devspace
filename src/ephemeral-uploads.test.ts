@@ -352,6 +352,19 @@ test("ephemeral upload router enforces single-use, TTL, size caps, mid-stream ab
   assert.deepEqual(leftoverPartials, []);
 
   // 7. Capacity eviction (maxEntries = 2) and TTL expiration.
+  const dotOnly = registry.mint({
+    workspaceId,
+    workspaceRoot: canonicalRoot,
+    allowedRoot: canonicalRoot,
+    destinationPath: "downloads/...猫",
+    fileNameHint: "...猫",
+    overwrite: false,
+  });
+
+  assert.ok(dotOnly);
+  assert.equal(dotOnly.fileName, "upload");
+  registry.clear();
+
   const oldest = registry.mint({
     workspaceId,
     workspaceRoot: canonicalRoot,
