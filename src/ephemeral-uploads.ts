@@ -170,7 +170,7 @@ export class EphemeralUploadRegistry {
     };
   }
 
-  claim(token: string, requestedFileName?: string): EphemeralUploadTicket | undefined {
+  peek(token: string, requestedFileName?: string): EphemeralUploadTicket | undefined {
     if (!TOKEN_PATTERN.test(token)) return undefined;
 
     const timestamp = this.now();
@@ -188,6 +188,14 @@ export class EphemeralUploadRegistry {
     if (requestedFileName !== undefined && requestedFileName !== ticket.fileName) {
       return undefined;
     }
+
+    return ticket;
+  }
+
+  claim(token: string, requestedFileName?: string): EphemeralUploadTicket | undefined {
+    const ticket = this.peek(token, requestedFileName);
+
+    if (!ticket) return undefined;
 
     this.tickets.delete(token);
 
@@ -392,9 +400,7 @@ export function createEphemeralUploadRouter(options: {
       return;
     }
 
-    const ticket = registry.claim(token, requestedFileName);
-
-    if (!ticket) {
+    if (!registry.peek(token, requestedFileName)) {
       rejectEarlyUpload(req, res, () => sendNotFound(res));
 
       return;
@@ -434,6 +440,15 @@ export function createEphemeralUploadRouter(options: {
         error: "too_many_uploads",
         message: "Too many concurrent uploads are in progress.",
       }));
+
+      return;
+    }
+
+    const ticket = registry.claim(token, requestedFileName);
+
+    if (!ticket) {
+      registry.releaseUploadSlot();
+      rejectEarlyUpload(req, res, () => sendNotFound(res));
 
       return;
     }
@@ -690,10 +705,16 @@ function sanitizeUploadUrlFileName(rawName: string): string {
 
   const cleanStem = stemSource
     .replace(/[^A-Za-z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
+    .replace(/^[.-]+|[.-]+$/g, "")
     .slice(0, 64);
 
-  return `${cleanStem || "upload"}${safeExt}`;
+  const candidate = `${cleanStem || "upload"}${safeExt}`;
+
+  if (!candidate || candidate === "." || candidate === "..") {
+    return "upload";
+  }
+
+  return candidate;
 }
 
 function setEphemeralUploadSecurityHeaders(res: Response): void {

@@ -1776,7 +1776,7 @@ function createDevspaceExpressApp(options: {
 }
 
 function hostHeaderAllowlistMiddleware(allowedHostnames: readonly string[]) {
-  const allowedSet = new Set(allowedHostnames);
+  const allowedSet = new Set(allowedHostnames.map(normalizeAllowlistHostname));
 
   return (req: Request, res: Response, next: NextFunction): void => {
     const hostHeader = req.headers.host;
@@ -1811,7 +1811,7 @@ function hostHeaderAllowlistMiddleware(allowedHostnames: readonly string[]) {
       return;
     }
 
-    if (!allowedSet.has(hostname)) {
+    if (!allowedSet.has(normalizeAllowlistHostname(hostname))) {
       res.status(403).json({
         jsonrpc: "2.0",
         error: {
@@ -1826,6 +1826,10 @@ function hostHeaderAllowlistMiddleware(allowedHostnames: readonly string[]) {
 
     next();
   };
+}
+
+function normalizeAllowlistHostname(hostname: string): string {
+  return hostname.replace(/^\[|\]$/g, "").toLowerCase();
 }
 
 async function isMainModule(): Promise<boolean> {
