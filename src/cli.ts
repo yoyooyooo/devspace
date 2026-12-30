@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { isJsonString, optionalFields } from "./json-value.js";
-import type { WireInput } from "./json-value.js";
+import { isJsonString, isObjectValue, optionalFields } from "./json-value.js";
+import type { JsonObject, WireInput } from "./json-value.js";
 import { createRequire } from "node:module";
 import { stdin as input, stdout as output } from "node:process";
 import { resolve } from "node:path";
@@ -86,6 +86,7 @@ type Command =
   | "agents"
   | "workflow"
   | "show-changes"
+  | "prepare-upload"
   | "help"
   | "version";
 
@@ -137,6 +138,10 @@ async function main(argv: string[]): Promise<void> {
       await runShowChanges(args);
 
       return;
+    case "prepare-upload":
+      await runPrepareUpload(args);
+
+      return;
     case "help":
       printHelp();
 
@@ -158,6 +163,7 @@ function normalizeCommand(command: string | undefined): Command {
     || command === "worktrees"
     || command === "agents"
     || command === "show-changes"
+    || command === "prepare-upload"
   ) return command;
 
   if (command === "workflow" && workflowsEnabled()) return command;
@@ -499,7 +505,7 @@ async function serve(): Promise<void> {
 
   const { configureHttpServer, createServer } = await import("./server.js");
   const { workspaceWebUrl } = await import("./workspace-web.js");
-  const { app, close, localAgentProviders } = createServer(config);
+  const { app, close, localAgentProviders, attachRuntimeControl } = createServer(config);
 
   const httpServer = app.listen(config.port, config.host, () => {
     console.log(`devspace listening on http://${config.host}:${config.port}/mcp`);
@@ -517,6 +523,7 @@ async function serve(): Promise<void> {
     console.log(`subagent providers: ${formatLocalAgentProviderStatusSummary(localAgentProviders)}`);
   });
 
+  attachRuntimeControl(httpServer);
   configureHttpServer(httpServer);
 
   let shuttingDown = false;
@@ -692,6 +699,7 @@ function printHelp(): void {
       "  devspace config set publicBaseUrl <url|null>",
       "  devspace worktrees prune Prune managed worktrees unused for 3 days",
       "  devspace show-changes <review-ref> [--json]",
+      "  devspace prepare-upload <path> [--workspace-id <id>] [--overwrite] [--json]",
       "  devspace agents targets [--json]  List usable subagent providers and profiles",
       "  devspace agents ls       List subagent sessions",
       "  devspace agents run <profile-or-provider> [options] [--worktree [--branch <name>]] <prompt>",
@@ -731,6 +739,106 @@ async function runShowChanges(args: string[]): Promise<void> {
   }
 
   console.log(review.patch || review.result);
+}
+
+async function runPrepareUpload(args: string[]): Promise<void> {
+  const usage = "Usage: devspace prepare-upload <path> [--workspace-id <id>] [--overwrite] [--json]";
+  const { args: commandArgs, json } = extractJsonOption(args);
+  let targetPath: string | undefined;
+  let workspaceId: string | undefined;
+  let overwrite = false;
+
+  for (let index = 0; index < commandArgs.length; index += 1) {
+    const arg = commandArgs[index]!;
+
+    if (arg === "--help" || arg === "-h") {
+      console.log(usage);
+
+      return;
+    }
+
+    if (arg === "--overwrite") {
+      overwrite = true;
+      continue;
+    }
+
+    if (arg === "--workspace-id") {
+      workspaceId = commandArgs[++index];
+
+      if (!workspaceId) throw new Error(usage);
+      continue;
+    }
+
+    if (arg.startsWith("--workspace-id=")) {
+      workspaceId = arg.slice("--workspace-id=".length);
+
+      if (!workspaceId) throw new Error(usage);
+      continue;
+    }
+
+    if (arg.startsWith("-")) {
+      throw new Error(usage);
+    }
+
+    if (targetPath !== undefined) {
+      throw new Error(usage);
+    }
+
+    targetPath = arg;
+  }
+
+  if (!targetPath) {
+    throw new Error(usage);
+  }
+
+  const config = loadConfig();
+  const { EPHEMERAL_UPLOADS_PATH, readRuntimeControlFile } = await import("./ephemeral-uploads.js");
+  const ctl = readRuntimeControlFile(config.stateDir);
+  const scope = resolveCliWorkspaceContext(config.allowedRoots);
+  const effectiveWorkspaceId = workspaceId ?? scope.workspaceId;
+
+  const response = await fetch(`http://${ctl.host}:${ctl.port}${EPHEMERAL_UPLOADS_PATH}/_mint`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${ctl.token}`,
+      "content-type": "application/json",
+      host: `${ctl.host}:${ctl.port}`,
+    },
+    body: JSON.stringify({
+      ...optionalFields(effectiveWorkspaceId ? { workspace_id: effectiveWorkspaceId } : undefined),
+      ...optionalFields(!effectiveWorkspaceId ? { workspace_root: scope.workspaceRoot } : undefined),
+      path: targetPath,
+      overwrite,
+    }),
+  });
+
+  const rawPayload: WireInput = await response.json().catch(() => undefined);
+
+  if (!response.ok || !isObjectValue(rawPayload) || Array.isArray(rawPayload)) {
+    let message = `Failed to mint upload URL (HTTP ${response.status}).`;
+
+    if (isObjectValue(rawPayload) && !Array.isArray(rawPayload)) {
+      // SAFETY: Verified non-null plain JSON object above.
+      const errObj = rawPayload as JsonObject;
+
+      if (isJsonString(errObj.message)) {
+        message = errObj.message;
+      }
+    }
+
+    throw new Error(message);
+  }
+
+  // SAFETY: Verified non-null plain JSON object above.
+  const payload = rawPayload as JsonObject;
+
+  if (json) {
+    printJson(payload);
+
+    return;
+  }
+
+  console.log(String(payload.upload_url ?? ""));
 }
 
 async function runAgentsCommand(args: string[]): Promise<void> {

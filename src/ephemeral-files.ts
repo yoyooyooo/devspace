@@ -98,7 +98,7 @@ export function isRemotePublicBaseUrl(publicBaseUrl: string): boolean {
 }
 
 export function redactEphemeralFilePath(path: string): string {
-  return path.replace(/(\/ephemeral-files\/)[^/?#]+/gi, "$1[REDACTED]");
+  return path.replace(/(\/ephemeral-(?:files|uploads)\/)[^/?#]+/gi, "$1[REDACTED]");
 }
 
 export function formatByteSize(bytes: number): string {

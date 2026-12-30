@@ -1,13 +1,12 @@
 import { unsafeNarrow } from "./unsafe-narrow.js";
 import { isObjectValue, isJsonString, isJsonNumber, optionalFields } from "./json-value.js";
 import type { WireInput, JsonObject } from "./json-value.js";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { access, realpath } from "node:fs/promises";
 import type { Server as HttpServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
 import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import { resourceUrlFromServerUrl } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
@@ -19,7 +18,7 @@ import {
   RESOURCE_MIME_TYPE,
 } from "@modelcontextprotocol/ext-apps/server";
 import express from "express";
-import type { Request, Response } from "express";
+import type { Express, NextFunction, Request, Response } from "express";
 import * as z from "zod/v4";
 import { CodeModeRegistry } from "./code-mode-registry.js";
 import { CodeModeExecutions, MAX_CODE_MODE_YIELD_MS, type ExecutionSnapshot } from "./code-mode-executions.js";
@@ -36,6 +35,15 @@ import {
   formatEphemeralFetchNotice,
   inspectBinaryMediaFile,
 } from "./ephemeral-files.js";
+import {
+  createEphemeralUploadRouter,
+  EPHEMERAL_UPLOADS_PATH,
+  EphemeralUploadRegistry,
+  formatEphemeralUploadNotice,
+  mintWorkspaceUploadTicket,
+  removeRuntimeControlFile,
+  writeRuntimeControlFile,
+} from "./ephemeral-uploads.js";
 import {
   createOpenAIIncomingArtifactAdapter,
   type IncomingArtifactAdapter,
@@ -93,6 +101,7 @@ import {
   CANCEL_TOOL_ANNOTATIONS,
   READ_ONLY_TOOL_ANNOTATIONS,
   SHELL_TOOL_ANNOTATIONS,
+  WRITE_TOOL_ANNOTATIONS,
   WORKSPACE_APP_URI,
   resolveToolAnnotations,
   toolNames,
@@ -114,9 +123,10 @@ function mcpServerInfo() {
 }
 
 interface RunningServer {
-  app: ReturnType<typeof createMcpExpressApp>;
+  app: Express;
   config: ServerConfig;
   localAgentProviders: LocalAgentProviderStatus[];
+  attachRuntimeControl(httpServer: HttpServer): void;
   close(): Promise<void>;
 }
 
@@ -506,6 +516,7 @@ function registerMcpSurface(
   codeModeExecutions?: CodeModeExecutions,
   workspaceActivityJournal?: WorkspaceActivityJournal,
   ephemeralFiles?: EphemeralFileRegistry,
+  ephemeralUploads?: EphemeralUploadRegistry,
   isGeminiCaller?: (extra: WireInput) => Promise<boolean>,
 ): void {
   const registrationTarget = trackToolActivity || workspaceActivityJournal
@@ -1003,6 +1014,92 @@ function registerMcpSurface(
     },
   );
 
+  if (ephemeralUploads?.isEnabled()) {
+    internalTarget.registerTool(
+      toolNames.prepareUpload,
+      {
+        title: "Prepare temporary file upload URL",
+        description:
+          "Mint a short-lived single-use HTTPS PUT URL to upload a binary file, image, or artifact directly into a workspace without base64 encoding. Upload raw file bytes via HTTP PUT to upload_url before it expires.",
+        inputSchema: {
+          workspace_id: z
+            .string()
+            .min(1)
+            .describe(workspaceIdDescription),
+          path: z
+            .string()
+            .min(1)
+            .describe("Relative destination file path inside the workspace."),
+          overwrite: z
+            .boolean()
+            .optional()
+            .describe("Replace an existing regular file at path when true. Defaults to false."),
+        },
+        outputSchema: resultOutputSchema({
+          upload_url: z.string(),
+          method: z.literal("PUT"),
+          workspace_id: z.string(),
+          path: z.string(),
+          overwrite: z.boolean(),
+          expires_in_seconds: z.number().int().positive(),
+          max_bytes: z.number().int().positive(),
+        }),
+        annotations: resolveToolAnnotations(config, toolNames.prepareUpload, WRITE_TOOL_ANNOTATIONS),
+      },
+      async ({ workspace_id, path, overwrite }) => {
+        const startedAt = performance.now();
+        const effectiveOverwrite = overwrite ?? false;
+
+        try {
+          const minted = await mintWorkspaceUploadTicket({
+            registry: ephemeralUploads,
+            workspaces,
+            workspaceId: workspace_id,
+            path,
+            overwrite: effectiveOverwrite,
+          });
+
+          const summary = formatEphemeralUploadNotice(minted);
+
+          logToolCall(config, {
+            tool: toolNames.prepareUpload,
+            workspaceId: workspace_id,
+            path: minted.destinationPath,
+            success: true,
+            durationMs: Math.round(performance.now() - startedAt),
+          });
+
+          return {
+            content: [textBlock(summary)],
+            structuredContent: {
+              result: summary,
+              upload_url: minted.url,
+              method: "PUT" as const,
+              workspace_id: minted.workspaceId,
+              path: minted.destinationPath,
+              overwrite: minted.overwrite,
+              expires_in_seconds: minted.expiresInSeconds,
+              max_bytes: minted.maxBytes,
+            },
+          };
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+
+          logToolCall(config, {
+            tool: toolNames.prepareUpload,
+            workspaceId: workspace_id,
+            path,
+            success: false,
+            error: message,
+            durationMs: Math.round(performance.now() - startedAt),
+          });
+
+          throw error;
+        }
+      },
+    );
+  }
+
   toolSurface.register({
     server: internalTarget,
     config,
@@ -1238,7 +1335,7 @@ export function createServer(
     ? undefined
     : Array.from(new Set([config.host, ...config.allowedHosts]));
 
-  const app = createMcpExpressApp({
+  const app = createDevspaceExpressApp({
     host: config.host,
     ...optionalFields(allowedHosts ? { allowedHosts } : undefined),
   });
@@ -1284,6 +1381,14 @@ export function createServer(
   const ephemeralFiles = new EphemeralFileRegistry({
     publicBaseUrl: config.publicBaseUrl,
   });
+
+  const ephemeralUploads = new EphemeralUploadRegistry({
+    publicBaseUrl: config.publicBaseUrl,
+    maxFileBytes: config.artifactMaxFileBytes,
+  });
+
+  const runtimeControlToken = randomBytes(32).toString("base64url");
+  let runtimeControlRecorded = false;
 
   const resolveLocalAgentProviders = () => buildLocalAgentProviderStatuses(
     config.subagents,
@@ -1354,6 +1459,7 @@ export function createServer(
         codeModeExecutions,
         workspaceActivityJournal,
         ephemeralFiles,
+        ephemeralUploads,
         isGeminiCaller,
       );
     });
@@ -1478,6 +1584,17 @@ export function createServer(
     next();
   });
 
+  app.use(EPHEMERAL_FILES_PATH, createEphemeralFileRouter(ephemeralFiles));
+
+  app.use(EPHEMERAL_UPLOADS_PATH, createEphemeralUploadRouter({
+    registry: ephemeralUploads,
+    config,
+    workspaces,
+    runtimeControlToken,
+  }));
+
+  app.use(express.json());
+
   app.use(
     mcpAuthRouter({
       provider: oauthProvider,
@@ -1512,8 +1629,6 @@ export function createServer(
     activity: workspaceActivity,
     workspaces,
   }));
-
-  app.use(EPHEMERAL_FILES_PATH, createEphemeralFileRouter(ephemeralFiles));
 
   app.get("/healthz", (_req, res) => {
     res.json({ ok: true, name: "devspace" });
@@ -1590,12 +1705,37 @@ export function createServer(
 
   let closePromise: Promise<void> | undefined;
 
+  const attachRuntimeControl = (httpServer: HttpServer): void => {
+    const writeIfBound = () => {
+      const written = writeRuntimeControlFile(
+        config.stateDir,
+        config.host,
+        httpServer.address(),
+        runtimeControlToken,
+      );
+
+      if (written) runtimeControlRecorded = true;
+    };
+
+    if (httpServer.listening) {
+      writeIfBound();
+    } else {
+      httpServer.once("listening", writeIfBound);
+    }
+  };
+
   return {
     app,
     config,
     localAgentProviders,
+    attachRuntimeControl,
     close: () => {
       closePromise ??= (async () => {
+        if (runtimeControlRecorded) {
+          removeRuntimeControlFile(config.stateDir);
+          runtimeControlRecorded = false;
+        }
+
         try {
           await mcpHandler.close();
         } catch (error) {
@@ -1607,6 +1747,7 @@ export function createServer(
         await codeModeExecutions?.shutdown();
         await toolActivities.waitForIdle();
         ephemeralFiles.clear();
+        ephemeralUploads.clear();
         workspaceActivity.close();
         await processSessions.shutdown();
         oauthProvider.close();
@@ -1615,6 +1756,75 @@ export function createServer(
 
       return closePromise;
     },
+  };
+}
+
+function createDevspaceExpressApp(options: {
+  host?: string;
+  allowedHosts?: readonly string[];
+} = {}): Express {
+  const host = options.host ?? "127.0.0.1";
+  const app = express();
+
+  if (options.allowedHosts) {
+    app.use(hostHeaderAllowlistMiddleware(options.allowedHosts));
+  } else if (host === "127.0.0.1" || host === "localhost" || host === "::1") {
+    app.use(hostHeaderAllowlistMiddleware(["localhost", "127.0.0.1", "[::1]"]));
+  }
+
+  return app;
+}
+
+function hostHeaderAllowlistMiddleware(allowedHostnames: readonly string[]) {
+  const allowedSet = new Set(allowedHostnames);
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const hostHeader = req.headers.host;
+
+    if (!hostHeader) {
+      res.status(403).json({
+        jsonrpc: "2.0",
+        error: {
+          code: -32000,
+          message: "Missing Host header",
+        },
+        id: null,
+      });
+
+      return;
+    }
+
+    let hostname: string;
+
+    try {
+      hostname = new URL(`http://${hostHeader}`).hostname;
+    } catch {
+      res.status(403).json({
+        jsonrpc: "2.0",
+        error: {
+          code: -32000,
+          message: `Invalid Host header: ${hostHeader}`,
+        },
+        id: null,
+      });
+
+      return;
+    }
+
+    if (!allowedSet.has(hostname)) {
+      res.status(403).json({
+        jsonrpc: "2.0",
+        error: {
+          code: -32000,
+          message: `Invalid Host: ${hostname}`,
+        },
+        id: null,
+      });
+
+      return;
+    }
+
+    next();
   };
 }
 
@@ -1628,7 +1838,7 @@ async function isMainModule(): Promise<boolean> {
 }
 
 if (await isMainModule()) {
-  const { app, config, close, localAgentProviders } = createServer();
+  const { app, config, close, localAgentProviders, attachRuntimeControl } = createServer();
 
   const httpServer = app.listen(config.port, config.host, () => {
     console.log(
@@ -1652,6 +1862,7 @@ if (await isMainModule()) {
     console.log(`subagent providers: ${formatLocalAgentProviderStatusSummary(localAgentProviders)}`);
   });
 
+  attachRuntimeControl(httpServer);
   configureHttpServer(httpServer);
 
   let shuttingDown = false;

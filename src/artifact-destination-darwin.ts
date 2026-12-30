@@ -10,6 +10,7 @@ import {
 import koffi from "koffi";
 import type {
   ArtifactEntry,
+  ArtifactEntryKind,
   ArtifactDestinationDirectory,
   ArtifactFile,
 } from "./artifact-destination.js";
@@ -66,6 +67,24 @@ export async function prepareDarwinArtifactDestinationDirectory(
 
     const finalParentFd = parentFd;
 
+    const inspectEntryKind = async (name: string): Promise<ArtifactEntryKind> => {
+      const entry = Buffer.alloc(144);
+
+      if (libc.fstatat(finalParentFd, name, entry, AT_SYMLINK_NOFOLLOW) < 0) {
+        const errno = koffi.errno();
+
+        if (errno === koffi.os.errno.ENOENT) return "missing";
+        throw new ArtifactError(
+          "artifact_entry_unsafe",
+          `Artifact entry could not be inspected safely (errno ${errno}).`,
+        );
+      }
+
+      const mode = entry.readUInt16LE(4);
+
+      return (mode & S_IFMT) === S_IFREG ? "regular_file" : "non_regular";
+    };
+
     return {
       async createExclusiveFile(name, mode) {
         const fd = libc.openat(
@@ -105,6 +124,7 @@ export async function prepareDarwinArtifactDestinationDirectory(
 
         return darwinArtifactEntry(entry);
       },
+      inspectEntryKind,
       async link(sourceName, destinationName) {
         if (libc.linkat(finalParentFd, sourceName, finalParentFd, destinationName, 0) === 0) {
           return;
@@ -122,6 +142,26 @@ export async function prepareDarwinArtifactDestinationDirectory(
         throw new ArtifactError(
           "artifact_destination_publish_failed",
           `Native file could not be published at the requested destination (errno ${errno}).`,
+        );
+      },
+      async replaceRegularFile(sourceName, destinationName) {
+        const existingKind = await inspectEntryKind(destinationName);
+
+        if (existingKind === "non_regular") {
+          throw new ArtifactError(
+            "artifact_destination_unsafe",
+            "Artifact destination is not a regular file.",
+          );
+        }
+
+        if (libc.renameat(finalParentFd, sourceName, finalParentFd, destinationName) === 0) {
+          return;
+        }
+
+        const errno = koffi.errno();
+        throw new ArtifactError(
+          "artifact_destination_publish_failed",
+          `Native file could not be replaced at the requested destination (errno ${errno}).`,
         );
       },
       async unlink(name) {
@@ -159,6 +199,7 @@ interface DarwinLibc {
   mkdirat(fd: number, path: string, mode: number): number;
   fstatat(fd: number, path: string, stat: Buffer, flags: number): number;
   linkat(oldFd: number, oldPath: string, newFd: number, newPath: string, flags: number): number;
+  renameat(oldFd: number, oldPath: string, newFd: number, newPath: string): number;
   unlinkat(fd: number, path: string, flags: number): number;
   dup(fd: number): number;
   fdopendir(fd: number): WireInput;
@@ -210,6 +251,7 @@ function createDarwinLibc(): DarwinLibc {
       ["int", "str", "void *", "int"],
     ),
     linkat: libc.func("linkat", "int", ["int", "str", "int", "str", "int"]),
+    renameat: libc.func("renameat", "int", ["int", "str", "int", "str"]),
     unlinkat: libc.func("unlinkat", "int", ["int", "str", "int"]),
     dup: libc.func("dup", "int", ["int"]),
     fdopendir: libc.func("fdopendir", DIR_PTR, ["int"]),

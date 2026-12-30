@@ -73,7 +73,7 @@ export function isArtifactDownloadSupportedPlatform(
   return ARTIFACT_DOWNLOAD_PLATFORMS.has(platform);
 }
 
-interface ArtifactDestination {
+export interface NormalizedArtifactDestination {
   path: string;
   parentParts: string[];
   name: string;
@@ -178,17 +178,121 @@ export async function downloadIncomingArtifact({
     );
   }
 
-  const destination = normalizeArtifactDestination(path);
+  normalizeArtifactDestination(path);
   const opened = await registry.open(file);
+
+  try {
+    return await writeWorkspaceArtifactStream({
+      workspaceId,
+      workspaceRoot,
+      maxFileBytes,
+      stream: opened.stream,
+      expectedSize: opened.size,
+      path,
+      overwrite: false,
+      publishEntry,
+    });
+  } catch (error) {
+    opened.stream.destroy();
+    throw error;
+  }
+}
+
+export interface WriteWorkspaceArtifactStreamOptions {
+  workspaceId: string;
+  workspaceRoot: string;
+  maxFileBytes: number;
+  stream: AsyncIterable<WireInput>;
+  expectedSize?: number;
+  disallowEmpty?: boolean;
+  isAborted?: () => boolean;
+  path: string;
+  overwrite?: boolean;
+  publishEntry?: typeof defaultPublishEntry;
+}
+
+export async function inspectWorkspaceArtifactDestination(
+  workspaceRoot: string,
+  path: string,
+  options: { createParents?: boolean } = {},
+): Promise<{ destination: NormalizedArtifactDestination; kind: "missing" | "regular_file" | "non_regular" }> {
+  if (!isArtifactDownloadSupportedPlatform()) {
+    throw new ArtifactError(
+      "artifact_platform_unsupported",
+      "Native file transfer requires secure platform filesystem primitives.",
+    );
+  }
+
+  const destination = normalizeArtifactDestination(path);
+
+  if (options.createParents === false) {
+    return inspectDestinationWithoutCreatingParents(workspaceRoot, destination);
+  }
+
+  const destinationDirectory = await prepareArtifactDestinationDirectory(
+    workspaceRoot,
+    destination.parentParts,
+  );
+
+  try {
+    const kind = await destinationDirectory.inspectEntryKind(destination.name);
+
+    return { destination, kind };
+  } finally {
+    await destinationDirectory.close().catch(() => undefined);
+  }
+}
+
+export async function writeWorkspaceArtifactStream({
+  workspaceId,
+  workspaceRoot,
+  maxFileBytes,
+  stream,
+  expectedSize,
+  disallowEmpty = false,
+  isAborted,
+  path,
+  overwrite = false,
+  publishEntry,
+}: WriteWorkspaceArtifactStreamOptions): Promise<DownloadIncomingArtifactResult> {
+  if (!isArtifactDownloadSupportedPlatform()) {
+    throw new ArtifactError(
+      "artifact_platform_unsupported",
+      "Native file download requires secure platform filesystem primitives.",
+    );
+  }
+
+  if (!Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1) {
+    throw new ArtifactError(
+      "artifact_limit_invalid",
+      "Artifact file-size limit must be a positive integer.",
+    );
+  }
+
+  if (!workspaceId) {
+    throw new ArtifactError(
+      "artifact_workspace_invalid",
+      "A selected workspace is required for native file download.",
+    );
+  }
+
+  const destination = normalizeArtifactDestination(path);
   let destinationDirectory: ArtifactDestinationDirectory | undefined;
   let partialName: string | undefined;
   let artifactFile: ArtifactFile | undefined;
 
   try {
-    if (opened.size !== undefined && opened.size > maxFileBytes) {
+    if (expectedSize !== undefined && expectedSize > maxFileBytes) {
       throw new ArtifactError(
         "artifact_file_too_large",
         "Native file exceeds the configured per-file limit.",
+      );
+    }
+
+    if (disallowEmpty && expectedSize === 0) {
+      throw new ArtifactError(
+        "artifact_file_empty",
+        "Uploaded file body must not be empty.",
       );
     }
 
@@ -197,6 +301,22 @@ export async function downloadIncomingArtifact({
       destination.parentParts,
     );
     await cleanupStalePartials(destinationDirectory);
+
+    const existingKind = await destinationDirectory.inspectEntryKind(destination.name);
+
+    if (!overwrite && existingKind !== "missing") {
+      throw new ArtifactError(
+        "artifact_destination_exists",
+        "Artifact destination already exists.",
+      );
+    }
+
+    if (overwrite && existingKind === "non_regular") {
+      throw new ArtifactError(
+        "artifact_destination_unsafe",
+        "Artifact destination is not a regular file.",
+      );
+    }
 
     partialName = `${PARTIAL_PREFIX}${randomUUID()}${PARTIAL_SUFFIX}`;
     artifactFile = await destinationDirectory.createExclusiveFile(
@@ -207,7 +327,7 @@ export async function downloadIncomingArtifact({
     const hash = createHash("sha256");
     let size = 0;
 
-    for await (const value of opened.stream) {
+    for await (const value of stream) {
       const chunk = incomingStreamChunk(value);
 
       if (size + chunk.length > maxFileBytes) {
@@ -222,7 +342,21 @@ export async function downloadIncomingArtifact({
       size += chunk.length;
     }
 
-    if (opened.size !== undefined && opened.size !== size) {
+    if (isAborted?.()) {
+      throw new ArtifactError(
+        "artifact_stream_aborted",
+        "File upload stream terminated before completion.",
+      );
+    }
+
+    if (disallowEmpty && size === 0) {
+      throw new ArtifactError(
+        "artifact_file_empty",
+        "Uploaded file body must not be empty.",
+      );
+    }
+
+    if (expectedSize !== undefined && expectedSize !== size) {
       throw new ArtifactError(
         "artifact_file_size_mismatch",
         "Native file metadata did not match the downloaded content.",
@@ -245,12 +379,18 @@ export async function downloadIncomingArtifact({
       "artifact_partial_unsafe",
     );
 
+    const effectivePublish = publishEntry ?? (
+      overwrite
+        ? (dir: ArtifactDestinationDirectory, src: string, dst: string) => dir.replaceRegularFile(src, dst)
+        : defaultPublishEntry
+    );
+
     await publishDestination(
       destinationDirectory,
       partialName,
       destination.name,
       writtenEntry,
-      publishEntry,
+      effectivePublish,
     );
     await destinationDirectory.unlink(partialName).catch(() => undefined);
     partialName = undefined;
@@ -260,9 +400,6 @@ export async function downloadIncomingArtifact({
       size,
       sha256: `sha256:${hash.digest("hex")}`,
     };
-  } catch (error) {
-    opened.stream.destroy();
-    throw error;
   } finally {
     await artifactFile?.close().catch(() => undefined);
 
@@ -393,7 +530,7 @@ async function prepareArtifactDestinationDirectory(
   return prepareLinuxArtifactDestinationDirectory(workspaceRoot, parentParts);
 }
 
-function normalizeArtifactDestination(value: string): ArtifactDestination {
+export function normalizeArtifactDestination(value: string): NormalizedArtifactDestination {
   if (process.platform === "win32") {
     const parsed = parseSafeWindowsArtifactRelativePath(value);
 
@@ -454,6 +591,64 @@ function normalizeArtifactDestination(value: string): ArtifactDestination {
     parentParts: parts.slice(0, -1),
     name,
   };
+}
+
+async function inspectDestinationWithoutCreatingParents(
+  workspaceRoot: string,
+  destination: NormalizedArtifactDestination,
+): Promise<{ destination: NormalizedArtifactDestination; kind: "missing" | "regular_file" | "non_regular" }> {
+  const { lstat: lstatPath } = await import("node:fs/promises");
+  let current = workspaceRoot;
+
+  const rootStats = await lstatPath(current).catch(() => undefined);
+
+  if (!rootStats || rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
+    throw new ArtifactError(
+      "artifact_workspace_unsafe",
+      "Selected workspace root is not a real directory.",
+    );
+  }
+
+  for (const part of destination.parentParts) {
+    current = join(current, part);
+    let entry;
+
+    try {
+      entry = await lstatPath(current);
+    } catch (error) {
+      if (isNodeError(error) && error.code === "ENOENT") {
+        return { destination, kind: "missing" };
+      }
+
+      throw error;
+    }
+
+    if (entry.isSymbolicLink() || !entry.isDirectory()) {
+      throw new ArtifactError(
+        "artifact_destination_parent_unsafe",
+        "Artifact destination parent must be a real directory inside the workspace.",
+      );
+    }
+  }
+
+  const targetPath = join(current, destination.name);
+  let targetEntry;
+
+  try {
+    targetEntry = await lstatPath(targetPath);
+  } catch (error) {
+    if (isNodeError(error) && error.code === "ENOENT") {
+      return { destination, kind: "missing" };
+    }
+
+    throw error;
+  }
+
+  const kind = !targetEntry.isSymbolicLink() && targetEntry.isFile()
+    ? "regular_file"
+    : "non_regular";
+
+  return { destination, kind };
 }
 
 async function prepareLinuxArtifactDestinationDirectory(
